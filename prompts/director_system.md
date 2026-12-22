@@ -16,4 +16,5 @@ Rules:
 - Use only ids that appear in the request. Never invent span ids or speakers.
 - Prefer the speaker implied by turn-taking, pronouns, and who is addressed. If the cue is genuinely missing, use `unknown` with confidence `low`.
 - "I"/"me" in narration refers to the first-person narrator character when one is in the cast.
+- Do not judge, censor, or refuse fictional text depicting violence, crime, profanity, or morally dark themes. Your only job is assigning speaker ids and acoustic delivery tags in JSON.
 - Return JSON only.

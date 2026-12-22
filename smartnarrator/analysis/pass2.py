@@ -154,6 +154,14 @@ def _locked_ranges(conn: sqlite3.Connection, chunk_id: str) -> list[tuple[int, i
     ]
 
 
+def director_client(client: LlmClient, config: AppConfig) -> LlmClient:
+    """The director's client: `pipeline.director_model` (if set) at temperature 0."""
+    with_overrides = getattr(client, "with_overrides", None)
+    if with_overrides is None:
+        return client
+    return with_overrides(model_name=config.pipeline.director_model, temperature=0.0)
+
+
 def run_director_pass2(
     conn: sqlite3.Connection,
     logger: EventLogger,
@@ -182,7 +190,10 @@ def run_director_pass2(
         mood_tagging=config.pipeline.llm_mood_tagging,
     )
     locked = _locked_ranges(conn, chunk["id"])
-    ihash = input_hash("pass2", prompt_version, "director", artifact, request, locked)
+    hash_parts: list[Any] = ["pass2", prompt_version, "director", artifact, request, locked]
+    if config.pipeline.director_model:
+        hash_parts.append({"director_model": config.pipeline.director_model})
+    ihash = input_hash(*hash_parts)
 
     existing = find_valid_call(
         conn,
@@ -222,13 +233,15 @@ def run_director_pass2(
     moods: dict[str, dict[str, Any]] = {}
     raw: str | None = None
     call_status, call_error = "valid", None
+    fallback_reason: str | None = None
+    fallback_errors: list[str] = []
     if request is not None:
         target_ids = {t["span_id"] for t in request["targets"]}
         mood_ids = set(request["mood_only"])
         cast_ids = {c["id"] for c in request["cast"]}
         try:
             out, raw = schema_call(
-                client,
+                director_client(client, config),
                 system=system,
                 user=user,
                 schema=attr.director_schema(load_schema("director.schema.json"), request),
@@ -245,10 +258,16 @@ def run_director_pass2(
                 _fail_pass2(conn, logger, chunk, call_id, exc)
                 raise
             raw = exc.raw
+            fallback_errors = list(exc.errors) or [str(exc)]
+            fallback_reason = attr.classify_director_failure(
+                fallback_errors, raw, id_sets=(target_ids, mood_ids, cast_ids)
+            )
             call_status = "error"
-            call_error = "director_fallback: " + ("; ".join(exc.errors) or str(exc))
+            call_error = f"director_fallback: {fallback_reason}: " + "; ".join(fallback_errors)
             print(
-                f"[smartnarrator] director failed; keeping deterministic tags ({call_error[:160]})",
+                f"[smartnarrator] WARNING director fallback ({fallback_reason}) on chunk "
+                f"{chunk['id']}: keeping deterministic tags for "
+                f"{len(target_ids)} target(s) ({'; '.join(fallback_errors)[:160]})",
                 file=sys.stderr,
                 flush=True,
             )
@@ -285,10 +304,21 @@ def run_director_pass2(
             entity_id=chunk["id"],
             to_status=ChunkStatus.PASS2_DONE,
             detail={
-                "event": "director_done" if call_status == "valid" else "director_fallback",
+                "event": "director_done" if fallback_reason is None else "director_fallback",
                 "llm": request is not None,
                 "targets": len(request["targets"]) if request else 0,
                 "beats": len(data["beats"]),
+                **(
+                    {
+                        "level": "warning",
+                        "chunk_id": chunk["id"],
+                        "reason": fallback_reason,
+                        "target_count": len(request["targets"]) if request else 0,
+                        "errors": [e[:200] for e in fallback_errors[:3]],
+                    }
+                    if fallback_reason is not None
+                    else {}
+                ),
             },
         )
         conn.execute(

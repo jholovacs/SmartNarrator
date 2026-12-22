@@ -78,6 +78,7 @@ pipeline:
   director_context_before: 4
   director_context_after: 2
   director_fallback: true    # on LLM failure keep deterministic tags instead of failing the chunk
+  director_model: null       # e.g. an abliterated Ollama model for the director only; null = llm.model_name
 
 casting:
   # AI voice casting (cast-voices); independent of llm.model_name.

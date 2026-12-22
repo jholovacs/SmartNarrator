@@ -45,6 +45,16 @@ class HttpLlmClient:
             float(temperature) if temperature is not None else config.temperature
         )
 
+    def with_overrides(
+        self, *, model_name: str | None = None, temperature: float | None = None
+    ) -> "HttpLlmClient":
+        """Same endpoint, different model/temperature (thinking stays disabled)."""
+        return HttpLlmClient(
+            self.config,
+            model_name=model_name or self.model_name,
+            temperature=self.temperature if temperature is None else temperature,
+        )
+
     def chat(
         self,
         *,
@@ -113,6 +123,14 @@ class ScriptedLlmClient:
     def __init__(self, responses: list[str] | None = None) -> None:
         self._queue: list[str] = list(responses or [])
         self.calls: list[list[dict[str, str]]] = []
+        self.overrides: list[dict[str, Any]] = []
+
+    def with_overrides(
+        self, *, model_name: str | None = None, temperature: float | None = None
+    ) -> "ScriptedLlmClient":
+        """Records the override and keeps sharing this client's response queue."""
+        self.overrides.append({"model_name": model_name, "temperature": temperature})
+        return self
 
     def push(self, content: str) -> None:
         self._queue.append(content)

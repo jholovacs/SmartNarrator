@@ -381,6 +381,27 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_director_report(args: argparse.Namespace) -> int:
+    from smartnarrator.analysis.director_report import director_report, format_director_report
+
+    cfg = load_config(args.config)
+    work_dir = Path(args.work_dir) if args.work_dir else Path(cfg.paths.work_dir)
+    db_path = repos.job_db_path(work_dir, args.job)
+    if not db_path.is_file():
+        print(f"job not found: {args.job}", file=sys.stderr)
+        return 1
+    conn = connect(db_path)
+    try:
+        report = director_report(conn, args.job)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(format_director_report(report))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smartnarrator",
@@ -417,6 +438,15 @@ def build_parser() -> argparse.ArgumentParser:
     status_p.add_argument("job_id", type=str)
     status_p.add_argument("--work-dir", type=Path, default=None)
     status_p.set_defaults(func=_cmd_status)
+
+    dreport_p = sub.add_parser(
+        "director-report",
+        help="List director fallback chunks and low-confidence dialogue beats",
+    )
+    dreport_p.add_argument("--job", required=True, help="Job id")
+    dreport_p.add_argument("--work-dir", type=Path, default=None)
+    dreport_p.add_argument("--json", action="store_true", help="Machine-readable output")
+    dreport_p.set_defaults(func=_cmd_director_report)
 
     resume_p = sub.add_parser(
         "resume",

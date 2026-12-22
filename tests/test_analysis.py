@@ -394,3 +394,241 @@ def test_status_shows_beats_and_characters(tmp_path: Path) -> None:
     assert payload["beat_count"] >= 1
     assert payload["character_count"] >= 1  # narrator
     assert payload["chunk_status_counts"].get("PASS2_DONE", 0) >= 1
+
+
+# ---------------------------------------------------------------- director stage
+
+DIRECTOR_STORY = (
+    "Chapter 1\n\n"
+    "Mara waited by the door.\n\n"
+    "\u201cHello,\u201d said Mara.\n\n"
+    "\u201cYou\u2019re late,\u201d Jonas said.\n\n"
+    "The clock ticked. Nobody moved. \u201cSorry.\u201d\n"
+)
+
+
+def _director_cfg(**pipeline_overrides) -> AppConfig:
+    base = _cfg()
+    return replace(
+        base,
+        pipeline=replace(
+            base.pipeline,
+            analysis_mode="preparse",
+            llm_mood_tagging=False,
+            use_spacy=False,
+            **pipeline_overrides,
+        ),
+    )
+
+
+def _ingest_story(tmp_path: Path, cfg: AppConfig) -> tuple[str, Path]:
+    src = tmp_path / "story.txt"
+    src.write_text(DIRECTOR_STORY, encoding="utf-8")
+    work = tmp_path / "work"
+    summary = ingest_manuscript(src, config=cfg, work_dir=work)
+    return summary["job_id"], work
+
+
+class _ConfirmAllDirector(ScriptedLlmClient):
+    """Resolves every target to its candidate (or ``fallback``) with neutral delivery."""
+
+    def __init__(self, fallback: str = "mara") -> None:
+        super().__init__()
+        self.fallback = fallback
+
+    def chat(self, *, messages, response_format=None):  # type: ignore[override]
+        from smartnarrator.llm.client import LlmResponse
+
+        self.calls.append(messages)
+        req = json.loads(messages[1]["content"])
+        resolutions = [
+            {
+                "span_id": t["span_id"],
+                "speaker_id": t.get("candidate") or self.fallback,
+                "confidence": "medium",
+                "evidence": "test",
+                "mood": "neutral",
+                **_delivery(),
+            }
+            for t in req["targets"]
+        ]
+        return LlmResponse(json.dumps({"resolutions": resolutions, "moods": []}), raw={})
+
+
+def test_director_model_override_is_forwarded(tmp_path: Path) -> None:
+    from smartnarrator.analysis.pass2 import director_client
+    from smartnarrator.llm.client import HttpLlmClient
+
+    abliterated = "huihui_ai/qwen3-abliterated:14b"
+    cfg = _director_cfg(director_model=abliterated)
+    job_id, work = _ingest_story(tmp_path, cfg)
+    client = _ConfirmAllDirector()
+    result = run_job(job_id, config=cfg, work_dir=work, client=client)
+    assert result["failed"] == 0
+    assert len(client.calls) == 1
+    assert client.overrides == [{"model_name": abliterated, "temperature": 0.0}]
+
+    # The real HTTP client swaps only the model/temperature for the director pass.
+    http = HttpLlmClient(replace(cfg.llm, temperature=0.1))
+    directed = director_client(http, cfg)
+    assert (directed.model_name, directed.temperature) == (abliterated, 0.0)
+    assert directed.config is http.config
+    assert (http.model_name, http.temperature) == ("scripted", 0.1)
+    default = director_client(http, _director_cfg())
+    assert (default.model_name, default.temperature) == ("scripted", 0.0)
+
+
+def test_director_refusal_falls_back_and_logs_event(tmp_path: Path) -> None:
+    from smartnarrator.analysis.director_report import director_report
+
+    cfg = _director_cfg()
+    job_id, work = _ingest_story(tmp_path, cfg)
+    client = ScriptedLlmClient()
+    for _ in range(cfg.llm.max_retries):
+        client.push("I'm sorry, but I can't help with content depicting violence.")
+    result = run_job(job_id, config=cfg, work_dir=work, client=client)
+    assert result["failed"] == 0
+    assert result["status"] == "awaiting_review"
+
+    conn = connect(repos.job_db_path(work, job_id))
+    try:
+        chunk = conn.execute("SELECT id, status FROM chunks WHERE job_id = ?", (job_id,)).fetchone()
+        assert chunk["status"] == "PASS2_DONE"
+        events = [
+            json.loads(r["detail"])
+            for r in conn.execute(
+                "SELECT detail FROM stage_events WHERE job_id = ? AND detail LIKE ?",
+                (job_id, "%director_fallback%"),
+            )
+        ]
+        assert len(events) == 1
+        ev = events[0]
+        assert ev["level"] == "warning"
+        assert (ev["chunk_id"], ev["reason"]) == (chunk["id"], "refusal")
+        assert ev["target_count"] == 3
+
+        dialogue = conn.execute(
+            "SELECT speaker_label, tenor_mood_tone, delivery_notes FROM audio_beats "
+            "WHERE job_id = ? AND beat_type = 'dialogue'",
+            (job_id,),
+        ).fetchall()
+        assert dialogue
+        for b in dialogue:
+            assert b["speaker_label"] == "unknown"  # unconfirmed names are never created
+            assert b["tenor_mood_tone"] == "neutral"
+            assert json.loads(b["delivery_notes"]) == _delivery()
+
+        report = director_report(conn, job_id)
+    finally:
+        conn.close()
+
+    jsonl = [
+        json.loads(line)
+        for line in (work / job_id / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    logged = [r["detail"] for r in jsonl if r["detail"].get("event") == "director_fallback"]
+    assert logged and logged[0]["reason"] == "refusal" and logged[0]["target_count"] == 3
+
+    assert report["fallback_count"] == 1
+    assert report["fallbacks"][0]["reason"] == "refusal"
+    assert report["fallbacks"][0]["chunk_id"] == chunk["id"]
+
+
+def test_director_non_json_is_schema_error_fallback(tmp_path: Path) -> None:
+    cfg = _director_cfg()
+    job_id, work = _ingest_story(tmp_path, cfg)
+    client = ScriptedLlmClient()
+    for _ in range(cfg.llm.max_retries):
+        client.push('{"resolutions": [')
+    result = run_job(job_id, config=cfg, work_dir=work, client=client)
+    assert result["failed"] == 0
+    conn = connect(repos.job_db_path(work, job_id))
+    try:
+        detail = json.loads(
+            conn.execute(
+                "SELECT detail FROM stage_events WHERE job_id = ? AND detail LIKE ?",
+                (job_id, "%director_fallback%"),
+            ).fetchone()["detail"]
+        )
+        assert detail["reason"] == "schema_error"
+    finally:
+        conn.close()
+
+
+def test_classify_director_failure_reasons() -> None:
+    from smartnarrator.analysis.attribution import classify_director_failure as classify
+
+    cast = {"mara", "jonas", "narrator", "unknown"}
+    assert classify(["no JSON object found in model output"], "I cannot assist with that.") == "refusal"
+    assert classify(["transport/error: timed out"], None) == "timeout"
+    assert classify(["transport/error: LLM HTTP 500"], None) == "transport"
+    assert classify(["resolutions[0]: unknown span_id 'x'"], "{}") == "unknown_ref"
+    enum_err = "'ghost' is not one of ['jonas', 'mara', 'narrator', 'unknown']"
+    assert classify([enum_err], "{}", id_sets=({"s1"}, cast)) == "unknown_ref"
+    pace_err = "'normal' is not one of ['slow', 'moderate', 'fast']"
+    assert classify([pace_err], "{}", id_sets=({"s1"}, cast)) == "schema_error"
+
+
+def test_assemble_payload_passes_resolutions_and_moods_through() -> None:
+    from smartnarrator.analysis.attribution import assemble_payload
+    from smartnarrator.analysis.preparse import NARRATION, QUOTE
+
+    text = "Mara sighed. \u201cFine.\u201d\n\n\u201cNo,\u201d Jonas said.\n"
+    q1 = text.index("\u201cFine")
+    q1_end = q1 + len("\u201cFine.\u201d")
+    q2 = text.index("\u201cNo")
+    q2_end = q2 + len("\u201cNo,\u201d")
+    tag_start = q2_end + 1
+
+    def span(sid, kind, start, end, para, speaker, conf, evidence=""):
+        return {
+            "span_id": sid, "kind": kind, "start": start, "end": end, "para": para,
+            "scene": 0, "cont": False, "speaker": speaker, "confidence": conf,
+            "evidence": evidence, "candidate": None, "tag": None,
+        }
+
+    artifact = {
+        "chunk_start": 0,
+        "pov": "third_limited",
+        "first_person_key": None,
+        "new_characters": [],
+        "spans": [
+            span("s0", NARRATION, 0, q1 - 1, 0, "narrator", "high", "narration"),
+            span("s1", QUOTE, q1, q1_end, 0, "mara", "medium", "action_beat"),
+            span("s2", QUOTE, q2, q2_end, 1, "jonas", "high", "tag:alias"),
+            span("s3", NARRATION, tag_start, len(text) - 1, 1, "narrator", "high", "narration"),
+        ],
+    }
+    resolution = {
+        "span_id": "s1", "speaker_id": "jonas", "confidence": "high",
+        "evidence": "answers the question", "mood": "resigned", "pace": "slow",
+        "intensity": "low", "whisper": True, "shout": False, "hesitation": True,
+    }
+    mood = {
+        "span_id": "s2", "mood": "defiant", "pace": "fast", "intensity": "high",
+        "whisper": False, "shout": True, "hesitation": False,
+    }
+    data = assemble_payload(
+        artifact, chunk_text=text, resolutions={"s1": resolution}, moods={"s2": mood},
+        locked_ranges=[],
+    )
+    by_span = {b["span_ids"][0]: b for b in data["beats"] if len(b["span_ids"]) == 1}
+    fields = ("pace", "intensity", "whisper", "shout", "hesitation")
+
+    b1 = by_span["s1"]
+    assert (b1["beat_type"], b1["speaker_key"], b1["tenor_mood_tone"]) == (
+        "dialogue", "jonas", "resigned",
+    )
+    assert b1["delivery_notes"] == {k: resolution[k] for k in fields}
+    assert data["spans"]["s1"] == {
+        "speaker": "jonas", "confidence": "high", "evidence": "llm:answers the question",
+        "candidate": None,
+    }
+
+    b2 = by_span["s2"]
+    assert (b2["speaker_key"], b2["tenor_mood_tone"]) == ("jonas", "defiant")
+    assert b2["delivery_notes"] == {k: mood[k] for k in fields}
+    assert data["spans"]["s2"]["confidence"] == "high"
+
+    assert by_span["s0"]["speaker_key"] == "narrator"
+    assert by_span["s0"]["tenor_mood_tone"] == "neutral"

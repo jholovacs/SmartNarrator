@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import sqlite3
+from collections.abc import Collection
 from typing import Any
 
 from smartnarrator.analysis import registry as reg
@@ -315,6 +317,51 @@ def _delivery(item: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
         return "neutral", dict(DEFAULT_DELIVERY)
     mood = str(item.get("mood") or "neutral").strip() or "neutral"
     return mood, {k: item.get(k, DEFAULT_DELIVERY[k]) for k in _DELIVERY_KEYS}
+
+
+FALLBACK_REASONS = ("timeout", "refusal", "schema_error", "unknown_ref", "transport")
+
+_REFUSAL_RE = re.compile(
+    r"\b(?:I\s+(?:can(?:no|')t|cannot|won't|will\s+not|am\s+(?:not\s+able|unable))"
+    r"|I'm\s+(?:sorry|not\s+able|unable)|as\s+an\s+AI|unable\s+to\s+(?:help|assist|comply)"
+    r"|(?:explicit|violent|harmful|sexual)\s+content|content\s+polic(?:y|ies))",
+    re.IGNORECASE,
+)
+_TIMEOUT_RE = re.compile(r"time(?:d)?\s*out|timeout", re.IGNORECASE)
+_UNKNOWN_REF_RE = re.compile(r"unknown (?:span_id|speaker_id)")
+_ENUM_RE = re.compile(r"is not one of (\[.*\])\s*$")
+
+
+def classify_director_failure(
+    errors: list[str],
+    raw: str | None,
+    *,
+    id_sets: Collection[Collection[str]] = (),
+) -> str:
+    """
+    Bucket a failed director call into one of `FALLBACK_REASONS`.
+
+    `id_sets` are the closed span/cast id enums of the request, so a schema
+    enum violation on an id counts as `unknown_ref` rather than `schema_error`.
+    """
+    text = (raw or "").strip()
+    if text and not text.startswith("{") and _REFUSAL_RE.search(text[:600]):
+        return "refusal"
+    if errors and all(e.startswith("transport/error") for e in errors):
+        return "timeout" if any(_TIMEOUT_RE.search(e) for e in errors) else "transport"
+    closed = [set(ids) for ids in id_sets if ids]
+    for e in errors:
+        if _UNKNOWN_REF_RE.search(e):
+            return "unknown_ref"
+        m = _ENUM_RE.search(e)
+        if m and closed:
+            try:
+                allowed = set(ast.literal_eval(m.group(1)))
+            except (ValueError, SyntaxError):
+                continue
+            if any(allowed == ids for ids in closed):
+                return "unknown_ref"
+    return "schema_error"
 
 
 def assemble_payload(

@@ -114,6 +114,9 @@ class PipelineConfig:
     director_context_before: int = 4
     director_context_after: int = 2
     director_fallback: bool = True
+    # Ollama model for the director pass only (e.g. an abliterated build);
+    # None uses llm.model_name.
+    director_model: str | None = None
 
 
 @dataclass(frozen=True)
