@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "smartnarrator/pass2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["narrator", "characters", "relationships", "beats"],
+  "properties": {
+    "narrator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pov", "focal_character_key"],
+      "properties": {
+        "pov": {
+          "enum": [
+            "first",
+            "second",
+            "third_limited",
+            "third_omniscient",
+            "unknown"
+          ]
+        },
+        "focal_character_key": { "type": ["string", "null"] }
+      }
+    },
+    "characters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entity_key",
+          "canonical_name",
+          "aliases",
+          "inferred_gender",
+          "age_bracket",
+          "accent_cues",
+          "vocal_traits",
+          "speaks_audible_dialogue",
+          "voices_chapter_narration",
+          "match_prior_id"
+        ],
+        "properties": {
+          "entity_key": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+          "canonical_name": { "type": "string", "minLength": 1 },
+          "aliases": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "inferred_gender": {
+            "enum": ["female", "male", "nonbinary", "unknown", "unspecified"]
+          },
+          "age_bracket": {
+            "enum": ["child", "teen", "adult", "elder", "unknown"]
+          },
+          "accent_cues": { "type": "array", "items": { "type": "string" } },
+          "vocal_traits": { "type": "array", "items": { "type": "string" } },
+          "speaks_audible_dialogue": { "type": "boolean" },
+          "voices_chapter_narration": { "type": "boolean" },
+          "match_prior_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "relationships": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from_key", "to_key", "relation", "evidence"],
+        "properties": {
+          "from_key": { "type": "string" },
+          "to_key": { "type": "string" },
+          "relation": { "type": "string", "minLength": 1 },
+          "evidence": { "type": "string" }
+        }
+      }
+    },
+    "beats": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "beat_order",
+          "beat_type",
+          "speaker_key",
+          "start",
+          "end",
+          "tenor_mood_tone",
+          "delivery_notes",
+          "pause_after_ms"
+        ],
+        "properties": {
+          "beat_order": { "type": "integer", "minimum": 0 },
+          "beat_type": {
+            "enum": ["narration", "dialogue", "internal_monologue", "sfx_cue"]
+          },
+          "speaker_key": { "type": "string", "minLength": 1 },
+          "start": { "type": "integer", "minimum": 0 },
+          "end": { "type": "integer", "minimum": 1 },
+          "tenor_mood_tone": { "type": "string" },
+          "delivery_notes": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pace", "intensity", "whisper", "shout", "hesitation"],
+            "properties": {
+              "pace": { "enum": ["slow", "moderate", "fast"] },
+              "intensity": { "enum": ["low", "medium", "high"] },
+              "whisper": { "type": "boolean" },
+              "shout": { "type": "boolean" },
+              "hesitation": { "type": "boolean" }
+            }
+          },
+          "pause_after_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          }
+        }
+      }
+    }
+  }
+}

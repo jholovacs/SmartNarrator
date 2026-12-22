@@ -1,0 +1,34 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Runtime / local config
+work/
+config.yaml
+*.db
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Vendored engines (cloned by indextts-setup / qwen-tts-setup); keep README only
+vendor/*
+!vendor/README.md
+
+# Voice reference audio is local; per-slot casting.json specs are tracked
+voices/**/*.wav
+voices/**/candidates/
+
+# Safety if someone tracks vendor without ignoring checkpoints
+vendor/**/.venv/
+vendor/**/checkpoints/
+vendor/**/checkpoints_2/
+
+# Per-job casting specs embed manuscript excerpts; keep local
+voices/**/casting.json

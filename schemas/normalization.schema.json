@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "smartnarrator/normalization",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tts_ready_text", "transforms"],
+  "properties": {
+    "tts_ready_text": { "type": "string", "minLength": 1 },
+    "transforms": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "start",
+          "end",
+          "original",
+          "replacement",
+          "ipa",
+          "confidence",
+          "source"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "heteronym",
+              "number",
+              "date",
+              "currency",
+              "unit",
+              "abbreviation",
+              "lexicon"
+            ]
+          },
+          "start": { "type": "integer", "minimum": 0 },
+          "end": { "type": "integer", "minimum": 1 },
+          "original": { "type": "string", "minLength": 1 },
+          "replacement": { "type": "string", "minLength": 1 },
+          "ipa": { "type": ["string", "null"] },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "source": { "enum": ["rule", "lexicon", "llm"] }
+        }
+      }
+    }
+  }
+}

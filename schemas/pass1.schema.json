@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "smartnarrator/pass1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "pov_pronouns",
+    "named_entities",
+    "dialogue_spans",
+    "speaker_tags",
+    "narration_segments",
+    "has_audible_dialogue"
+  ],
+  "properties": {
+    "pov_pronouns": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "named_entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["surface", "start", "end", "kind"],
+        "properties": {
+          "surface": { "type": "string", "minLength": 1 },
+          "start": { "type": "integer", "minimum": 0 },
+          "end": { "type": "integer", "minimum": 1 },
+          "kind": { "enum": ["person", "place", "organization", "other"] }
+        }
+      }
+    },
+    "dialogue_spans": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end", "quote_style", "text"],
+        "properties": {
+          "start": { "type": "integer", "minimum": 0 },
+          "end": { "type": "integer", "minimum": 1 },
+          "quote_style": {
+            "enum": ["double", "single", "dash", "guillemet", "other"]
+          },
+          "text": { "type": "string" }
+        }
+      }
+    },
+    "speaker_tags": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "dialogue_index",
+          "tag_text",
+          "tag_start",
+          "tag_end",
+          "attributed_name",
+          "direction"
+        ],
+        "properties": {
+          "dialogue_index": { "type": "integer", "minimum": 0 },
+          "tag_text": { "type": "string" },
+          "tag_start": { "type": "integer", "minimum": 0 },
+          "tag_end": { "type": "integer", "minimum": 0 },
+          "attributed_name": { "type": "string", "minLength": 1 },
+          "direction": {
+            "enum": ["before", "after", "interrupting", "none"]
+          }
+        }
+      }
+    },
+    "narration_segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end"],
+        "properties": {
+          "start": { "type": "integer", "minimum": 0 },
+          "end": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "has_audible_dialogue": { "type": "boolean" }
+  }
+}

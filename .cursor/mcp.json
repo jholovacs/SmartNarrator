@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "smartnarrator": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "D:/Code/SmartNarrator",
+        "smartnarrator",
+        "mcp"
+      ]
+    }
+  }
+}

@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SmartNarrator Proof</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header class="top">
+    <div>
+      <p class="brand">SmartNarrator</p>
+      <label class="title-edit">Project
+        <input id="titleInput" type="text" value="" aria-label="Project title" />
+      </label>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Studio views">
+      <button type="button" class="tab active" role="tab" id="tabProof" aria-selected="true" data-tab="proof">Proof</button>
+      <button type="button" class="tab" role="tab" id="tabVoices" aria-selected="false" data-tab="voices">Voices</button>
+      <button type="button" class="tab" role="tab" id="tabFinishing" aria-selected="false" data-tab="finishing">Finishing</button>
+    </nav>
+    <div class="progress-block">
+      <p id="progressLabel">0 / 0 proofed</p>
+      <div class="bar"><span id="progressBar"></span></div>
+      <button type="button" id="btnFinish" disabled>Finish proofing</button>
+    </div>
+  </header>
+
+  <section id="viewProof" class="view layout" role="tabpanel" aria-labelledby="tabProof">
+    <aside class="rail">
+      <div class="rail-head">
+        <h2>Beats</h2>
+        <label class="check"><input type="checkbox" id="onlyUnproofed" /> Unproofed only</label>
+      </div>
+      <ol id="beatList"></ol>
+    </aside>
+
+    <section class="stage">
+      <div class="meta">
+        <span id="beatType" class="chip"></span>
+        <span id="speakerChip" class="chip speaker"></span>
+        <span id="moodChip" class="chip muted"></span>
+      </div>
+      <div class="source-block">
+        <p class="source-label">Manuscript</p>
+        <p id="sourceContext" class="source-context" aria-live="polite"></p>
+      </div>
+      <p class="spoken-label">Spoken / TTS</p>
+      <p id="lineText" class="line"></p>
+      <audio id="player" controls></audio>
+      <div class="transport">
+        <button type="button" id="btnPrev">Prev</button>
+        <button type="button" id="btnPlay">Play</button>
+        <button type="button" id="btnReplay">Replay</button>
+        <button type="button" id="btnNext">Next</button>
+        <button type="button" id="btnOk" class="primary">Mark OK</button>
+      </div>
+      <p class="hint">Space play/pause · ← → prev/next · O mark OK</p>
+    </section>
+
+    <aside class="inspector">
+      <h2>Beat</h2>
+      <label>Speaker
+        <select id="speakerSelect"></select>
+      </label>
+      <label>TTS text
+        <textarea id="ttsText" rows="10"></textarea>
+      </label>
+      <div class="row structure-row">
+        <button type="button" id="btnSplit" title="Split at cursor in TTS text">Split at cursor</button>
+        <button type="button" id="btnMerge" title="Merge with the next beat">Merge with next</button>
+      </div>
+      <p class="hint structure-hint">Split at the caret in TTS text. After split/merge, set speakers if needed, then Re-synth.</p>
+      <label>Mood / tone
+        <input id="moodInput" type="text" placeholder="calm, tense, warm…" />
+      </label>
+
+      <h2>Delivery</h2>
+      <div class="param-grid">
+        <label>Pace
+          <select id="delPace">
+            <option value="slow">slow</option>
+            <option value="moderate" selected>moderate</option>
+            <option value="fast">fast</option>
+          </select>
+        </label>
+        <label>Intensity
+          <select id="delIntensity">
+            <option value="low">low</option>
+            <option value="medium" selected>medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+      </div>
+      <div class="check-row">
+        <label class="check"><input type="checkbox" id="delWhisper" /> Whisper</label>
+        <label class="check"><input type="checkbox" id="delShout" /> Shout</label>
+        <label class="check"><input type="checkbox" id="delHesitation" /> Hesitation</label>
+      </div>
+      <label class="advanced">Delivery JSON
+        <textarea id="deliveryText" rows="3"></textarea>
+      </label>
+      <label>Pause after (ms)
+        <input id="pauseAfter" type="number" min="0" step="10" value="0" />
+      </label>
+
+      <p class="hint">Speaker, mood, delivery, and TTS text auto-save. Re-synth still needed to hear audio changes.</p>
+      <div class="row">
+        <button type="button" id="btnSave">Save now</button>
+        <button type="button" id="btnResynth" class="primary">Re-synth</button>
+      </div>
+
+      <h2>Ask AI</h2>
+      <label>Instruction
+        <textarea id="aiInstruction" rows="3" placeholder="Make this Jenny, quieter and more resigned"></textarea>
+      </label>
+      <div class="row">
+        <button type="button" id="btnAiPreview">Preview</button>
+        <button type="button" id="btnAiApply" class="primary">Apply &amp; re-synth</button>
+      </div>
+      <pre id="aiPreview" class="preview"></pre>
+      <p id="statusMsg" class="status"></p>
+    </aside>
+  </section>
+
+  <section id="viewVoices" class="view voices-view" role="tabpanel" aria-labelledby="tabVoices" hidden>
+    <div class="voices-intro">
+      <div>
+        <h2>Cast voices</h2>
+        <p class="hint">Dialogue and narration are separate cast slots with separate voice profiles. Tune each independently, save, then re-synth only that character. Preview uses the current card’s controls.</p>
+        <div class="row">
+          <button type="button" id="btnExportVoices">Export voices</button>
+          <button type="button" id="btnImportVoices">Import voices</button>
+          <input type="file" id="fileImportVoices" accept=".zip,application/zip" hidden />
+        </div>
+      </div>
+      <div class="preview-panel">
+        <audio id="voicePreview" controls class="voice-preview"></audio>
+        <pre id="previewApplied" class="preview-applied">Preview applied params will show here.</pre>
+      </div>
+    </div>
+    <div id="castList" class="cast-grid"></div>
+  </section>
+
+  <section id="viewFinishing" class="view finishing-view" role="tabpanel" aria-labelledby="tabFinishing" hidden>
+    <div class="finish-panel">
+      <header class="finish-intro">
+        <h2>Finishing</h2>
+        <p class="hint">Inspect and fix beats on the <strong>Proof</strong> tab first (split/merge, speakers, delivery). Build Audio stays locked until every speakable beat is Mark OK.</p>
+      </header>
+
+      <section class="finish-card">
+        <h3>Inspection</h3>
+        <p id="finishInspectLabel" class="finish-stat">0 / 0 Mark OK</p>
+        <p id="finishAudioLabel" class="hint">0 beats with audio</p>
+      </section>
+
+      <section class="finish-card" id="scriptCard">
+        <h3>Acting script</h3>
+        <p class="hint">Cleaned spoken lines with stage directions from mood/delivery. Available before TTS.</p>
+        <div class="row">
+          <button type="button" id="btnGenScript">Generate Script</button>
+          <button type="button" id="btnDownloadScript">Download</button>
+        </div>
+        <pre id="scriptPreview" class="script-preview">Generate a script to preview it here.</pre>
+      </section>
+
+      <section class="finish-card">
+        <h3>Build Audio</h3>
+        <p class="hint">Force re-synthesize every speakable beat after inspection.</p>
+        <button type="button" id="btnBuildAudio" class="primary" disabled>Build Audio</button>
+        <p id="buildAudioStatus" class="status"></p>
+      </section>
+
+      <section class="finish-card">
+        <h3>Dry Run</h3>
+        <p class="hint">Play beat WAVs in order. Pause if something sounds wrong, open that beat in Proof, fix, re-synth, then resume.</p>
+        <audio id="dryPlayer" controls class="dry-player"></audio>
+        <p id="dryNowPlaying" class="finish-stat">—</p>
+        <div class="row">
+          <button type="button" id="btnDryPrev" title="Previous beat">Prev</button>
+          <button type="button" id="btnDryPlay">Play</button>
+          <button type="button" id="btnDryPause">Pause</button>
+          <button type="button" id="btnDryNext" title="Next beat">Next</button>
+          <button type="button" id="btnDryStop">Stop</button>
+          <button type="button" id="btnDryOpen">Open in Proof</button>
+          <button type="button" id="btnDryResume">Resume from here</button>
+        </div>
+        <p class="hint">← → while Finishing is focused (not in a text field) also steps beats.</p>
+      </section>
+
+      <section class="finish-card">
+        <h3>Build Audiobook</h3>
+        <p class="hint">Assemble beat audio with two-pass loudnorm (-23 LUFS, -3.0 dBTP, LRA 11) into a single MP3.</p>
+        <div class="row">
+          <button type="button" id="btnBuildBook" class="primary">Build Audiobook</button>
+          <a id="linkAudiobook" class="button-link" href="/api/audiobook" hidden download>Download MP3</a>
+          <label class="check"><input type="checkbox" id="keepChapterWavs" /> Keep chapter WAVs</label>
+        </div>
+        <p id="buildBookStatus" class="status"></p>
+      </section>
+
+      <section class="finish-card">
+        <h3>Project</h3>
+        <div class="row">
+          <button type="button" id="btnExportProject">Export project</button>
+          <button type="button" id="btnImportProject">Import project</button>
+          <input type="file" id="fileImportProject" accept=".zip,application/zip" hidden />
+        </div>
+        <p id="projectIoStatus" class="status"></p>
+      </section>
+
+      <p id="finishStatus" class="status"></p>
+    </div>
+  </section>
+
+  <div id="busyModal" class="busy-modal" hidden aria-live="assertive" aria-busy="true">
+    <div class="busy-card" role="dialog" aria-modal="true" aria-labelledby="busyTitle">
+      <div class="busy-spinner" aria-hidden="true"></div>
+      <h2 id="busyTitle">Working…</h2>
+      <p id="busyDetail">Please wait.</p>
+      <p id="busyElapsed" class="busy-elapsed">0:00</p>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

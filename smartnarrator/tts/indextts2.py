@@ -1,0 +1,295 @@
+"""IndexTTS-2 / 2.5 synthesizer adapter (HTTP client + optional in-process)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from smartnarrator.tts.base import SynthRequest, SynthResult
+from smartnarrator.tts.emotion import build_emotion_controls, resolve_reference_clip
+from smartnarrator.tts.stub import read_wav_duration_ms
+
+
+class IndexTTS2Error(RuntimeError):
+    """Raised when IndexTTS synthesis fails."""
+
+
+InferFn = Callable[..., Any]
+
+
+class IndexTTS2Synthesizer:
+    """
+    Real-voice synthesizer via IndexTTS-2 or IndexTTS-2.5.
+
+    Modes:
+    - HTTP (preferred): POST to a local IndexTTS server (`endpoint`).
+    - Local: import `indextts.infer_v2` / `infer_v2_5` when `model_dir` is set
+      and the package is importable in this process (usually a separate venv).
+    """
+
+    engine_name = "indextts2"
+
+    def __init__(
+        self,
+        *,
+        endpoint: str | None = None,
+        model_dir: str | Path | None = None,
+        cfg_path: str | Path | None = None,
+        sample_rate: int = 48000,
+        use_fp16: bool = True,
+        use_bf16: bool = True,
+        version: str = "2.5",
+        timeout_s: float = 300.0,
+        infer_fn: InferFn | None = None,
+        resample_output: bool = True,
+    ) -> None:
+        self.endpoint = (endpoint or "").rstrip("/") or None
+        self.model_dir = Path(model_dir) if model_dir else None
+        self.cfg_path = Path(cfg_path) if cfg_path else None
+        self.sample_rate = sample_rate
+        self.use_fp16 = use_fp16
+        self.use_bf16 = use_bf16
+        self.version = version
+        self.timeout_s = timeout_s
+        self._infer_fn = infer_fn
+        self.resample_output = resample_output
+        self._local_tts: Any | None = None
+
+    def synthesize(self, request: SynthRequest, dest: Path) -> SynthResult:
+        bank = request.voice.reference_bank
+        if bank is None and isinstance(request.voice.engine_params, dict):
+            raw_bank = request.voice.engine_params.get("reference_bank")
+            if isinstance(raw_bank, dict):
+                bank = raw_bank
+
+        resolved = resolve_reference_clip(
+            reference_audio_path=request.voice.reference_audio_path,
+            reference_bank=bank,
+            tenor_mood_tone=request.tenor_mood_tone,
+            delivery_notes=request.delivery_notes,
+            is_narrator=request.voice.is_narrator,
+            emotion_baseline=request.voice.emotion_baseline,
+        )
+        if resolved.path is None:
+            if not request.voice.reference_audio_path and not bank:
+                raise IndexTTS2Error(
+                    f"voice profile {request.voice.name!r} has no reference_audio_path"
+                )
+            raise IndexTTS2Error(
+                f"reference audio not found: {request.voice.reference_audio_path or bank}"
+            )
+        ref_path = resolved.path
+
+        emo = build_emotion_controls(
+            tenor_mood_tone=request.tenor_mood_tone,
+            delivery_notes=request.delivery_notes,
+            emotion_baseline=request.voice.emotion_baseline,
+            engine_params=request.voice.engine_params,
+            is_narrator=request.voice.is_narrator,
+            matched_mood_clip=resolved.matched_mood_clip,
+        )
+        # Map SmartNarrator speed (>1 faster) to IndexTTS duration_factor (>1 slower).
+        speed = request.voice.speed or 1.0
+        if speed > 0 and "duration_factor" not in emo:
+            emo["duration_factor"] = max(0.5, min(2.0, 1.0 / speed))
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".indextts.partial.wav")
+        if tmp.exists():
+            tmp.unlink()
+
+        payload = {
+            "text": request.text,
+            "spk_audio_prompt": str(ref_path.resolve()),
+            "output_path": str(tmp.resolve()),
+            **emo,
+        }
+
+        if self.endpoint:
+            self._synthesize_http(payload)
+        else:
+            self._synthesize_local(payload)
+
+        if not tmp.is_file() or tmp.stat().st_size < 64:
+            raise IndexTTS2Error("IndexTTS produced no audio")
+
+        final = self._maybe_resample(tmp, dest) if self.resample_output else tmp
+        if final != dest and final.exists():
+            if dest.exists():
+                dest.unlink()
+            final.replace(dest)
+        elif tmp.exists() and tmp.resolve() != dest.resolve():
+            if dest.exists():
+                dest.unlink()
+            tmp.replace(dest)
+
+        import wave
+
+        with wave.open(str(dest), "rb") as wf:
+            actual_rate = wf.getframerate() or self.sample_rate
+            duration_ms = int(round(1000 * wf.getnframes() / actual_rate))
+        return SynthResult(
+            wav_path=dest,
+            duration_ms=duration_ms,
+            sample_rate=actual_rate,
+        )
+
+    def _synthesize_http(self, payload: dict[str, Any]) -> None:
+        assert self.endpoint is not None
+        url = f"{self.endpoint}/tts"
+        try:
+            with httpx.Client(timeout=self.timeout_s) as client:
+                resp = client.post(url, json=payload)
+        except httpx.HTTPError as exc:
+            raise IndexTTS2Error(f"IndexTTS HTTP error: {exc}") from exc
+        if resp.status_code != 200:
+            raise IndexTTS2Error(
+                f"IndexTTS HTTP {resp.status_code}: {resp.text[:800]}"
+            )
+        try:
+            data = resp.json()
+        except json.JSONDecodeError as exc:
+            raise IndexTTS2Error(f"IndexTTS bad JSON: {resp.text[:400]}") from exc
+        if not data.get("ok", True):
+            raise IndexTTS2Error(data.get("error") or "IndexTTS returned ok=false")
+        out = data.get("output_path")
+        expected = payload["output_path"]
+        if out and Path(out).resolve() != Path(expected).resolve():
+            # Server wrote elsewhere — copy into expected path.
+            shutil.copy2(out, expected)
+
+    def _synthesize_local(self, payload: dict[str, Any]) -> None:
+        tts = self._ensure_local()
+        kwargs = {
+            "spk_audio_prompt": payload["spk_audio_prompt"],
+            "text": payload["text"],
+            "output_path": payload["output_path"],
+            "verbose": False,
+        }
+        for key in (
+            "emo_audio_prompt",
+            "emo_alpha",
+            "emo_vector",
+            "use_emo_text",
+            "emo_text",
+            "duration_factor",
+            "lang",
+            "use_random",
+        ):
+            if key in payload:
+                kwargs[key] = payload[key]
+        tts.infer(**kwargs)
+
+    def _ensure_local(self) -> Any:
+        if self._infer_fn is not None:
+            return _InferProxy(self._infer_fn)
+        if self._local_tts is not None:
+            return self._local_tts
+        if self.model_dir is None:
+            raise IndexTTS2Error(
+                "tts.engine=indextts2 requires tts.endpoint (HTTP server) "
+                "or tts.model_dir (in-process IndexTTS checkout)"
+            )
+        model_dir = self.model_dir
+        cfg = self.cfg_path or (model_dir / "config.yaml")
+        if not cfg.is_file():
+            raise IndexTTS2Error(f"IndexTTS config not found: {cfg}")
+
+        # Prefer 2.5, fall back to 2.
+        try:
+            from indextts.infer_v2_5 import IndexTTS2 as TTS25  # type: ignore
+
+            self._local_tts = TTS25(
+                cfg_path=str(cfg),
+                model_dir=str(model_dir),
+                use_bf16=self.use_bf16,
+            )
+            return self._local_tts
+        except ImportError:
+            pass
+        try:
+            from indextts.infer_v2 import IndexTTS2 as TTS2  # type: ignore
+
+            self._local_tts = TTS2(
+                cfg_path=str(cfg),
+                model_dir=str(model_dir),
+                use_fp16=self.use_fp16,
+                use_cuda_kernel=False,
+                use_deepspeed=False,
+            )
+            return self._local_tts
+        except ImportError as exc:
+            raise IndexTTS2Error(
+                "indextts package not importable in this environment; "
+                "run the companion HTTP server from the index-tts checkout "
+                "and set tts.endpoint"
+            ) from exc
+
+    def _maybe_resample(self, src: Path, dest: Path) -> Path:
+        """Resample to configured sample_rate when ffmpeg is available."""
+        import wave
+
+        with wave.open(str(src), "rb") as wf:
+            rate = wf.getframerate()
+        if rate == self.sample_rate:
+            return src
+
+        from smartnarrator.audio.ffmpeg_util import find_ffmpeg
+
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            # Keep native rate; mastering may need matching rates later.
+            print(
+                f"[smartnarrator] IndexTTS output {rate} Hz "
+                f"(target {self.sample_rate}); ffmpeg missing — keeping native rate",
+                file=sys.stderr,
+                flush=True,
+            )
+            return src
+
+        out = dest.with_suffix(".resampled.partial.wav")
+        if out.exists():
+            out.unlink()
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-y",
+                "-i",
+                str(src),
+                "-ar",
+                str(self.sample_rate),
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not out.is_file():
+            print(
+                f"[smartnarrator] resample failed; keeping {rate} Hz: "
+                f"{(proc.stderr or '')[-200:]}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return src
+        src.unlink(missing_ok=True)
+        return out
+
+
+class _InferProxy:
+    def __init__(self, fn: InferFn) -> None:
+        self._fn = fn
+
+    def infer(self, **kwargs: Any) -> Any:
+        return self._fn(**kwargs)

@@ -1,0 +1,85 @@
+# SmartNarrator
+
+Local, offline-first, resumable agentic audiobook production pipeline.
+
+## Status
+
+Phases 0–6 and MCP are implemented. TTS defaults to a silent stub; set `tts.engine: indextts2` and run the companion IndexTTS server for real cloned voices with per-beat emotion.
+
+## Setup
+
+```bash
+uv sync --extra dev
+cp config.example.yaml config.yaml
+# Point llm.base_url / model_name at Ollama or another OpenAI-compatible server.
+```
+
+## Usage
+
+```bash
+# Git Bash: use forward slashes in Windows paths
+# Same manuscript bytes reuse the existing job (pass --force-new only if you mean it)
+uv run smartnarrator ingest 'D:/path/to/story.txt'
+uv run smartnarrator resume <job_id>
+uv run smartnarrator status <job_id>
+uv run smartnarrator normalize <job_id>
+uv run smartnarrator export-review <job_id>
+# edit work/<job_id>/review/*.yaml (assign voices in voice_*.yaml)
+uv run smartnarrator import-review <job_id>
+uv run smartnarrator approve <job_id>
+uv run smartnarrator synth <job_id>
+uv run smartnarrator master <job_id>
+# optional: uv run smartnarrator master <job_id> --m4b
+
+# Fix one line / one character without rebuilding everything:
+# per-beat WAVs live in work/<job_id>/audio/cache/; assembly list in masters/*.parts.json
+uv run smartnarrator synth <job_id> --character jenny --force
+uv run smartnarrator synth <job_id> --beat <beat_id> --force
+uv run smartnarrator master <job_id> --force
+```
+
+Mastering needs `ffmpeg` on PATH (or `SMARTNARRATOR_FFMPEG`) for loudnorm and M4B. Without it, chapter WAVs are still written via a passthrough backend for local smoke tests.
+
+## IndexTTS-2 voices (vendored)
+
+IndexTTS lives under `vendor/index-tts` (cloned by setup; weights not committed).
+
+```bash
+# One-time: clone + install GPU deps into vendor/index-tts/.venv
+uv run smartnarrator indextts-setup
+
+# One-time: download IndexTTS-2.5 weights into vendor/index-tts/checkpoints
+uv run smartnarrator indextts-setup --skip-clone --skip-sync --download-model 2.5
+
+# Start the TTS server (separate terminal)
+uv run smartnarrator indextts-serve
+```
+
+`config.yaml` already points at `engine: indextts2` / `http://127.0.0.1:9880`.
+
+Characters need a short reference WAV on each `voice_profiles.reference_audio_path`. Beat `tenor_mood_tone` / `delivery_notes` drive emotion. Assign in review → `import-review` → `approve` → `synth`.
+
+Supported inputs: `.txt`, `.md`, `.epub`.
+
+Jobs live under `work/<job_id>/` (`source.txt`, `pipeline.db`, `events.jsonl`, `review/`). After analysis, chunks are `PASS2_DONE` and the job is `awaiting_review`.
+
+Watch progress:
+
+```bash
+uv run smartnarrator status <job_id>
+tail -f work/<job_id>/events.jsonl
+```
+
+## MCP (Cursor)
+
+Project MCP config is in [`.cursor/mcp.json`](.cursor/mcp.json). After reload, the `smartnarrator` server exposes tools like `get_status`, `list_chunks`, `get_chunk_detail`, `get_events`, `resume_job` (defaults to 1 chunk), `request_stop`, `requeue_chunks`, `normalize`, `export_review`, `import_review`, `approve`, `synth`, `master`, and `set_llm_model`.
+
+```bash
+uv run smartnarrator mcp
+```
+
+## Tests
+
+```bash
+uv run pytest
+```

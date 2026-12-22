@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "smartnarrator/director",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["resolutions", "moods"],
+  "properties": {
+    "resolutions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "span_id", "speaker_id", "confidence", "evidence",
+          "mood", "pace", "intensity", "whisper", "shout", "hesitation"
+        ],
+        "properties": {
+          "span_id": { "enum": ["__TARGET_IDS__"] },
+          "speaker_id": { "enum": ["__CAST_IDS__"] },
+          "confidence": { "enum": ["high", "medium", "low"] },
+          "evidence": { "type": "string", "maxLength": 200 },
+          "mood": { "type": "string", "maxLength": 40 },
+          "pace": { "enum": ["slow", "moderate", "fast"] },
+          "intensity": { "enum": ["low", "medium", "high"] },
+          "whisper": { "type": "boolean" },
+          "shout": { "type": "boolean" },
+          "hesitation": { "type": "boolean" }
+        }
+      }
+    },
+    "moods": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["span_id", "mood", "pace", "intensity", "whisper", "shout", "hesitation"],
+        "properties": {
+          "span_id": { "enum": ["__MOOD_IDS__"] },
+          "mood": { "type": "string", "maxLength": 40 },
+          "pace": { "enum": ["slow", "moderate", "fast"] },
+          "intensity": { "enum": ["low", "medium", "high"] },
+          "whisper": { "type": "boolean" },
+          "shout": { "type": "boolean" },
+          "hesitation": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

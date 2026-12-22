@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "smartnarrator/voice_casting",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "slot_type",
+    "age_gender",
+    "pitch_timbre",
+    "accent_diction",
+    "pace_cadence",
+    "emotional_baseline",
+    "voice_design_prompt",
+    "sample_line",
+    "rationale"
+  ],
+  "properties": {
+    "slot_type": {
+      "type": "string",
+      "enum": [
+        "narration",
+        "dialogue"
+      ],
+      "description": "Echoed from input; determines whether calm narrator constraints apply."
+    },
+    "age_gender": {
+      "type": "string",
+      "description": "Concise age bracket and vocal gender presentation, e.g., 'male, mid-50s' or 'female, late 20s'."
+    },
+    "pitch_timbre": {
+      "type": "string",
+      "description": "Objective register and vocal texture only, e.g., 'low-mid pitch, slightly gravelly and dry'."
+    },
+    "accent_diction": {
+      "type": "string",
+      "description": "Accent and articulation clarity, e.g., 'general American English, crisp diction'."
+    },
+    "pace_cadence": {
+      "type": "string",
+      "description": "Speaking tempo and rhythm, e.g., 'slow, measured pace with brief pauses'."
+    },
+    "emotional_baseline": {
+      "type": "string",
+      "description": "Baseline energy level. For narration slots, must remain calm, steady, and composed."
+    },
+    "voice_design_prompt": {
+      "type": "string",
+      "minLength": 15,
+      "maxLength": 280,
+      "description": "Single cohesive VoiceDesign instruction under 40 words combining the acoustic fields. No personality labels, actor names, or contradictions."
+    },
+    "sample_line": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 260,
+      "description": "1-2 spoken sentences (~10-15 seconds) containing a statement and a question or pause, with no stage directions or quotes."
+    },
+    "rationale": {
+      "type": "string",
+      "maxLength": 300,
+      "description": "1 concise sentence noting which story clues drove the casting choices and any conservative defaults used."
+    }
+  }
+}

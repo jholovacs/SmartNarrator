@@ -1,0 +1,89 @@
+llm:
+  base_url: "http://localhost:11434/v1"
+  # Must match a model installed on the server (ollama list / GET /v1/models).
+  model_name: "writer-70b:latest"
+  num_ctx: 8192
+  temperature: 0.0
+  json_mode: "json_object"  # schema | json_object | prompt_only
+  timeout_s: 120
+  max_retries: 3
+
+ingest:
+  max_chunk_chars: 4000
+  synthesize_frontmatter: false
+  chapter_heading_patterns:
+    - '(?im)^chapter\s+(\d+|[ivxlcdm]+)\b.*$'
+    - '(?im)^#{1,3}\s+chapter\s+.+$'
+    - '(?im)^part\s+(\d+|[ivxlcdm]+)\b.*$'
+  scene_break_patterns:
+    - '(?m)^\s*\*{3,}\s*$'
+    - '(?m)^\s*-{3,}\s*$'
+    - '(?m)^\s*(?:\*\s*){3,}$'
+  frontmatter_title_patterns:
+    - '(?i)^(copyright|dedication|epigraph|acknowledg(e)?ments|contents|table of contents|title page|about the author)\b'
+
+normalize:
+  heteronyms: true
+  numbers: true
+  abbreviations: true
+  heteronym_words:
+    - read
+    - lead
+    - wind
+    - tear
+    - bow
+    - live
+    - minute
+    - bass
+    - record
+    - object
+    - close
+    - desert
+    - refuse
+
+tts:
+  # stub | indextts2
+  engine: indextts2
+  # uv run smartnarrator indextts-setup && uv run smartnarrator indextts-serve
+  endpoint: "http://127.0.0.1:9880"
+  sample_rate: 48000
+  model_dir: null
+  cfg_path: null
+  version: "2.5"        # 2 | 2.5 | auto
+  use_fp16: true
+  use_bf16: true
+  timeout_s: 300
+
+mastering:
+  target_lufs: -23.0
+  true_peak_dbfs: -3.0
+  lra: 11.0
+  gap_ms: 250
+  output_format: wav  # wav | m4b | mp3
+  keep_chapter_wavs: false
+  normalize_beats: true
+  trim_silence: true
+  silence_threshold_db: -55.0
+
+pipeline:
+  stop_after: awaiting_review
+  continue_on_chunk_failure: true
+  prompt_version: "v2"
+  allow_unknown_speakers: false
+  # preparse = deterministic quote/narration spans + regex/spaCy speaker tags;
+  # the LLM only resolves uncertain quotes and tags mood. legacy = old LLM parser.
+  analysis_mode: preparse
+  llm_mood_tagging: true
+  use_spacy: true            # optional: uv pip install spacy + en_core_web_sm
+  director_context_before: 4
+  director_context_after: 2
+  director_fallback: true    # on LLM failure keep deterministic tags instead of failing the chunk
+
+casting:
+  # AI voice casting (cast-voices); independent of llm.model_name.
+  model_name: "qwen3:14b"
+  temperature: 0.2
+  max_retries: 1  # one retry with the exact validation errors
+
+paths:
+  work_dir: work
