@@ -405,7 +405,11 @@ def synthesize_beat(
             (chash, beat["id"]),
         )
 
-        status = beat["status"]
+        # The caller's row may be stale (Proof Studio can render beats mid-run).
+        current = conn.execute(
+            "SELECT status FROM audio_beats WHERE id = ?", (beat["id"],)
+        ).fetchone()
+        status = current["status"] if current is not None else beat["status"]
         if status == BeatStatus.APPROVED:
             transition(
                 conn,
@@ -671,6 +675,14 @@ def synth_job(
         for beat_idx, beat in enumerate(beats, start=1):
             if max_beats is not None and processed >= max_beats:
                 break
+
+            fresh = conn.execute(
+                "SELECT * FROM audio_beats WHERE id = ?", (beat["id"],)
+            ).fetchone()
+            if fresh is None:
+                skipped_other += 1
+                continue
+            beat = fresh
 
             if beat["status"] in (BeatStatus.SYNTHESIZED, BeatStatus.MASTERED) and not force:
                 text_check = _beat_speak_text(beat)

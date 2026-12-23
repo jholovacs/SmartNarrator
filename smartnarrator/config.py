@@ -183,7 +183,7 @@ class TtsConfig:
     transfer: str = "auto"
     # Long beats (whole paragraphs) are spoken in sentence-sized pieces and joined: a request
     # of ~300 characters can exhaust memory on the Mac (MPS) TTS server. 0 disables chunking.
-    max_chunk_chars: int = 200
+    max_chunk_chars: int = 260
     chunk_gap_ms: int = 140
 
     def __post_init__(self) -> None:

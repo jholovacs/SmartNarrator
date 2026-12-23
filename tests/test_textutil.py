@@ -9,6 +9,7 @@ def test_trim_edges_strips_whitespace_and_every_quote_style() -> None:
     assert trim_edges("\u201e\u00abHi\u00bb\u201f") == "Hi"
     assert trim_edges("\n \u201c \u2018 Go. \u2019 \u201d \n") == "Go."
     assert trim_edges("Don\u2019t stop") == "Don\u2019t stop"  # interior marks stay
+    assert trim_edges(',\u201d I say resignedly.') == "I say resignedly."  # stranded tag comma
     assert trim_edges("\u201c\u201d") == ""
     assert trim_edges(None) == ""
 

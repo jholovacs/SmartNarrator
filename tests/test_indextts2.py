@@ -24,10 +24,10 @@ def test_emotion_from_tenor_and_delivery() -> None:
         emotion_baseline="calm",
     )
     assert emo["duration_factor"] == pytest.approx(0.85)
-    assert emo["emo_alpha"] == pytest.approx(0.75)
+    assert emo["emo_alpha"] == pytest.approx(0.9)
     assert emo.get("emo_vector") == [
         0.0,
-        0.7,
+        0.85,
         0.0,
         0.0,
         0.1,

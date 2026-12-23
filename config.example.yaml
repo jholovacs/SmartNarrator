@@ -72,6 +72,10 @@ tts:
   use_fp16: true
   use_bf16: true
   timeout_s: 300
+  # Text longer than this is spoken in sentence-sized requests and the audio joined; a
+  # ~300-character request can exhaust memory on a Mac (MPS) server. 0 disables.
+  max_chunk_chars: 260
+  chunk_gap_ms: 140
 
 mastering:
   target_lufs: -23.0

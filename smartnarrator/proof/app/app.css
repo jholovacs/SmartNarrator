@@ -516,6 +516,26 @@ body.is-busy { overflow: hidden; }
   width: 100%;
   margin: 0.5rem 0;
 }
+.dry-now {
+  margin: 0.75rem 0 0.25rem;
+}
+.dry-now-meta {
+  margin: 0 0 0.25rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.dry-now-text {
+  margin: 0;
+  font-size: 1.1rem;
+  line-height: 1.55;
+  color: var(--focus);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  /* Grow to fit the whole beat; no clipping or inner scrolling. */
+  height: auto;
+  max-height: none;
+  overflow: visible;
+}
 .button-link {
   display: inline-flex;
   align-items: center;

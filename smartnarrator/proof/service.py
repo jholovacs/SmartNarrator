@@ -388,6 +388,7 @@ def _casting_summary(
     neutral_digest = _file_digest(neutral) if neutral.is_file() else None
     primary_posix = _posix(primary_ref).casefold() if primary_ref else ""
     primary_is_neutral = bool(neutral_digest) and primary_posix == _posix(neutral).casefold()
+    chosen_path = _posix(((doc.get("chosen") or {}).get("path")) or "").casefold()
     takes = []
     for t in forge.get("takes") or []:
         if not isinstance(t, dict):
@@ -396,9 +397,16 @@ def _casting_summary(
         exists = bool(tpath) and Path(tpath).is_file()
         if t.get("ok") and not exists:
             continue  # take file was cleaned up since
+        tposix = _posix(tpath).casefold() if tpath else ""
         is_current = bool(exists) and (
-            _posix(tpath).casefold() == primary_posix
-            or (primary_is_neutral and _file_digest(tpath) == neutral_digest)
+            tposix == primary_posix
+            or (
+                primary_is_neutral
+                and (
+                    (bool(chosen_path) and tposix == chosen_path)
+                    or (not chosen_path and _file_digest(tpath) == neutral_digest)
+                )
+            )
         )
         takes.append(
             {
@@ -599,17 +607,23 @@ def choose_casting_take(
         raise ProofError(f"take not found: {take_path}")
 
     neutral = folder / "neutral.wav"
+    prev_chosen = ((doc or {}).get("chosen") or {}).get("path") if isinstance(doc, dict) else None
+    same_chosen = (
+        bool(prev_chosen)
+        and _posix(prev_chosen).casefold() == _posix(src).casefold()
+        and neutral.is_file()
+    )
     replaced = None
-    if neutral.is_file() and _file_digest(neutral) != _file_digest(src):
+    if neutral.is_file() and not same_chosen:
         stamp = utc_now().replace(":", "").replace("-", "")
         backup = cand_dir / f"neutral_prev_{stamp}.wav"
         shutil.copyfile(neutral, backup)
         replaced = _posix(backup)
-    contents_changed = not neutral.is_file() or _file_digest(neutral) != _file_digest(src)
-    if contents_changed:
-        tmp = neutral.with_suffix(".wav.partial")
-        shutil.copyfile(src, tmp)
-        tmp.replace(neutral)
+    contents_changed = not same_chosen
+    if contents_changed or not (folder / "whisper.wav").is_file():
+        from smartnarrator.audio.refprep import prepare_slot_reference_clips
+
+        prepare_slot_reference_clips(src, folder, overwrite_whisper=contents_changed)
 
     result = set_character_voice(
         job_id,
@@ -1566,8 +1580,10 @@ def patch_beat(
             params += [char["id"], char["entity_key"]]
 
         if tts_ready_text is not None:
+            # Spoken text never begins or ends on whitespace or a quotation mark, however
+            # the editor (or a stale browser tab) sends it.
             updates.append("tts_ready_text = ?")
-            params.append(tts_ready_text)
+            params.append(trim_edges(tts_ready_text))
         if tenor_mood_tone is not None:
             updates.append("tenor_mood_tone = ?")
             params.append(tenor_mood_tone)

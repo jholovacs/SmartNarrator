@@ -16,20 +16,27 @@ _WORD = re.compile(r"\S+")
 # plus backtick. Apostrophe-like marks are included on purpose: beats shouldn't start or
 # end on any quote character.
 EDGE_QUOTES = frozenset("\"'`\u201c\u201d\u201e\u201f\u2018\u2019\u201a\u201b\u00ab\u00bb\u2039\u203a")
+# Punctuation left stranded at the *start* of a dialogue-tag beat (e.g. `,” I say`) should
+# be trimmed with leading quotes, while trailing sentence/clause punctuation stays intact.
+_LEADING_GLUE = frozenset(",;:")
 
 
-def _is_edge(ch: str) -> bool:
+def _is_leading_edge(ch: str) -> bool:
+    return ch.isspace() or ch in EDGE_QUOTES or ch in _LEADING_GLUE
+
+
+def _is_trailing_edge(ch: str) -> bool:
     return ch.isspace() or ch in EDGE_QUOTES
 
 
 def trim_edges(text: str | None) -> str:
-    """Remove leading/trailing whitespace and quotation marks (single, double, directional)."""
+    """Remove leading/trailing whitespace and quotation marks (plus leading comma/colon glue)."""
     if not text:
         return ""
     start, end = 0, len(text)
-    while start < end and _is_edge(text[start]):
+    while start < end and _is_leading_edge(text[start]):
         start += 1
-    while end > start and _is_edge(text[end - 1]):
+    while end > start and _is_trailing_edge(text[end - 1]):
         end -= 1
     return text[start:end]
 
@@ -37,12 +44,13 @@ def trim_edges(text: str | None) -> str:
 def trim_span(source: str, start: int, end: int) -> tuple[int, int]:
     """
     Narrow [start, end) within ``source`` so it neither begins nor ends on whitespace or a
-    quotation mark. A span that is nothing but such characters is returned unchanged.
+    quotation mark (or leading comma/semicolon/colon glue). A span that is nothing but such
+    characters is returned unchanged.
     """
     s, e = start, end
-    while s < e and _is_edge(source[s]):
+    while s < e and _is_leading_edge(source[s]):
         s += 1
-    while e > s and _is_edge(source[e - 1]):
+    while e > s and _is_trailing_edge(source[e - 1]):
         e -= 1
     if s >= e:
         return start, end
@@ -86,8 +94,8 @@ def _cut(text: str, start: int, end: int, pattern: re.Pattern[str]) -> list[tupl
 
 
 def _units(text: str, max_words: int) -> list[tuple[int, int]]:
-    """Sentences; overlong sentences become clauses, overlong clauses become word runs."""
-    limit = max_words * 3 // 2
+    """Sentences; only truly huge sentences (~2.25x target) break into clauses, then words."""
+    limit = max_words * 9 // 4
     units: list[tuple[int, int]] = []
     for sent in _cut(text, 0, len(text), _SENTENCE_END):
         if word_count(text[sent[0] : sent[1]]) <= limit:

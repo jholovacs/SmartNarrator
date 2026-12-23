@@ -1397,3 +1397,12 @@ def test_split_long_beats_splits_by_sentence_and_moves_edits(tmp_path: Path) -> 
     assert edit["beat_id"] == last["id"]
     assert last["raw_text"][edit["span_start"] : edit["span_end"]] == "42"
     assert split_long_beats(job_id, work_dir=work)["split"] == 0  # idempotent
+
+
+def test_patch_beat_trims_spoken_text_edges(tmp_path: Path) -> None:
+    job_id, work = _seed(tmp_path)
+    beat = list_beats(job_id, work_dir=work)["beats"][0]
+    out = patch_beat(
+        job_id, beat["id"], tts_ready_text='  \u201cHello world. \n\n\u201d ', work_dir=work
+    )
+    assert out["tts_ready_text"] == "Hello world."

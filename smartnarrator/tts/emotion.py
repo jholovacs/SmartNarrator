@@ -23,26 +23,26 @@ CANONICAL_MOOD_BUCKETS: tuple[str, ...] = (
 # IndexTTS emotion vector order:
 # [happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]
 _KEYWORD_VECTORS: dict[str, list[float]] = {
-    "happy": [0.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.0],
-    "joyful": [0.7, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.0],
-    "amused": [0.55, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.2],
-    "excited": [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.35, 0.0],
-    "angry": [0.0, 0.7, 0.0, 0.0, 0.1, 0.0, 0.05, 0.0],
-    "furious": [0.0, 0.85, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0],
-    "sad": [0.0, 0.0, 0.65, 0.0, 0.0, 0.25, 0.0, 0.0],
-    "sorrow": [0.0, 0.0, 0.55, 0.0, 0.0, 0.35, 0.0, 0.0],
-    "afraid": [0.0, 0.0, 0.0, 0.7, 0.0, 0.15, 0.1, 0.0],
-    "fear": [0.0, 0.0, 0.0, 0.7, 0.0, 0.15, 0.1, 0.0],
-    "scared": [0.0, 0.0, 0.0, 0.7, 0.0, 0.15, 0.1, 0.0],
-    "disgust": [0.0, 0.1, 0.0, 0.0, 0.7, 0.1, 0.0, 0.0],
-    "melancholy": [0.0, 0.0, 0.25, 0.0, 0.0, 0.6, 0.0, 0.1],
-    "surprised": [0.15, 0.0, 0.0, 0.1, 0.0, 0.0, 0.7, 0.0],
+    "happy": [0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.0],
+    "joyful": [0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.0],
+    "amused": [0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0],
+    "excited": [0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.35, 0.0],
+    "angry": [0.0, 0.85, 0.0, 0.0, 0.1, 0.0, 0.05, 0.0],
+    "furious": [0.0, 0.9, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0],
+    "sad": [0.0, 0.0, 0.75, 0.0, 0.0, 0.2, 0.0, 0.0],
+    "sorrow": [0.0, 0.0, 0.65, 0.0, 0.0, 0.3, 0.0, 0.0],
+    "afraid": [0.0, 0.0, 0.0, 0.8, 0.0, 0.1, 0.1, 0.0],
+    "fear": [0.0, 0.0, 0.0, 0.8, 0.0, 0.1, 0.1, 0.0],
+    "scared": [0.0, 0.0, 0.0, 0.8, 0.0, 0.1, 0.1, 0.0],
+    "disgust": [0.0, 0.1, 0.0, 0.0, 0.8, 0.1, 0.0, 0.0],
+    "melancholy": [0.0, 0.0, 0.3, 0.0, 0.0, 0.65, 0.0, 0.0],
+    "surprised": [0.1, 0.0, 0.0, 0.1, 0.0, 0.0, 0.8, 0.0],
     "calm": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.85],
     "neutral": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.85],
-    "gentle": [0.2, 0.0, 0.0, 0.0, 0.0, 0.05, 0.0, 0.55],
-    "warm": [0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5],
-    "tense": [0.0, 0.15, 0.0, 0.25, 0.0, 0.2, 0.1, 0.15],
-    "urgent": [0.1, 0.2, 0.0, 0.25, 0.0, 0.0, 0.25, 0.0],
+    "gentle": [0.25, 0.0, 0.0, 0.0, 0.0, 0.05, 0.0, 0.55],
+    "warm": [0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5],
+    "tense": [0.0, 0.2, 0.0, 0.55, 0.0, 0.1, 0.15, 0.0],
+    "urgent": [0.0, 0.3, 0.0, 0.4, 0.0, 0.0, 0.3, 0.0],
     "whisper": [0.0, 0.0, 0.05, 0.2, 0.0, 0.3, 0.0, 0.3],
 }
 
@@ -557,6 +557,19 @@ def resolve_reference_clip(
             p = Path(cand)
             if p.is_file():
                 resolved = p.resolve()
+                if bucket == "whisper":
+                    from smartnarrator.audio.refprep import ensure_whisper_clip_for_ref
+
+                    derived = ensure_whisper_clip_for_ref(resolved)
+                    if derived is not None:
+                        wres = derived.resolve()
+                        return ResolvedReference(
+                            bucket="whisper",
+                            path=wres,
+                            source="bank:whisper",
+                            matched_mood_clip=True,
+                            fingerprint=file_audio_fingerprint(wres),
+                        )
                 return ResolvedReference(
                     bucket=bucket,
                     path=resolved,
@@ -569,6 +582,19 @@ def resolve_reference_clip(
         p = Path(reference_audio_path)
         if p.is_file():
             resolved = p.resolve()
+            if bucket == "whisper":
+                from smartnarrator.audio.refprep import ensure_whisper_clip_for_ref
+
+                derived = ensure_whisper_clip_for_ref(resolved)
+                if derived is not None:
+                    wres = derived.resolve()
+                    return ResolvedReference(
+                        bucket="whisper",
+                        path=wres,
+                        source="bank:whisper",
+                        matched_mood_clip=True,
+                        fingerprint=file_audio_fingerprint(wres),
+                    )
             return ResolvedReference(
                 bucket=bucket,
                 path=resolved,
@@ -630,16 +656,25 @@ def build_emotion_controls(
     if "duration_factor" not in out:
         if pace == "slow":
             out["duration_factor"] = 1.2
+        elif whisper:
+            out["duration_factor"] = 1.15
         elif pace == "fast":
             out["duration_factor"] = 0.85
+    else:
+        # Modulate around the voice's configured base rate when beat pace is explicit.
+        base_df = float(out["duration_factor"])
+        if whisper or pace == "slow":
+            out["duration_factor"] = round(min(2.0, base_df * 1.12), 3)
+        elif pace == "fast":
+            out["duration_factor"] = round(max(0.5, base_df * 0.9), 3)
 
     if "emo_alpha" not in out:
         if intensity == "high":
-            alpha = 0.75
+            alpha = 0.9
         elif intensity == "low":
-            alpha = 0.45
+            alpha = 0.55
         else:
-            alpha = 0.6
+            alpha = 0.8
         if matched_mood_clip:
             # Let the dedicated mood reference clip's natural prosody lead.
             alpha = round(min(alpha, 0.45), 2)
@@ -647,6 +682,7 @@ def build_emotion_controls(
 
     tenor = (tenor_mood_tone or "").strip()
     baseline = "calm" if is_narrator else (emotion_baseline or "").strip()
+    is_whisper_beat = whisper or _has_any(tenor.casefold(), _WHISPER_CUES)
 
     if "emo_audio_prompt" not in out and "emo_vector" not in out and "emo_text" not in out:
         if is_narrator and not is_narrator_beat_overridden(tenor_mood_tone, delivery):
@@ -655,13 +691,28 @@ def build_emotion_controls(
                 out["emo_alpha"] = min(float(out.get("emo_alpha", 0.5)), 0.5)
             return out
 
-        vector = _vector_from_text(tenor) or _vector_from_text(baseline)
+        if is_whisper_beat and matched_mood_clip:
+            # A dedicated whisper reference clip is already unvoiced; mixing voiced
+            # emotion prototypes from IndexTTS's emo_matrix would re-introduce voicing.
+            if "emo_alpha" not in params:
+                out["emo_alpha"] = 0.0
+            return out
+
+        vector = _vector_from_text(tenor)
+        if vector is None and not tenor:
+            vector = _vector_from_text(baseline)
         if whisper:
             vector = list(_KEYWORD_VECTORS["whisper"])
         elif shout:
             vector = list(_KEYWORD_VECTORS["angry"])
         if vector is not None:
             out["emo_vector"] = vector
+            if "emo_alpha" not in params and not matched_mood_clip:
+                # Sad/melancholic prototypes drag long pauses above ~0.72; calm/neutral stay gentle.
+                if vector[2] >= 0.5 or vector[5] >= 0.5:
+                    out["emo_alpha"] = min(float(out["emo_alpha"]), 0.72)
+                elif vector[7] >= 0.8:
+                    out["emo_alpha"] = min(float(out["emo_alpha"]), 0.5)
         else:
             # Free-form description for Qwen emotion / emo_text path.
             bits = [p for p in (tenor, baseline) if p]

@@ -225,6 +225,25 @@ def synthesize(payload: dict[str, Any]) -> dict[str, Any]:
         return {"output_path": out}
 
 
+def _emo_vector_from_free_text(text: str) -> tuple[list[float], float]:
+    """Map free-form mood descriptions when QwenEmotion is not loaded."""
+    # [happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]
+    rules: list[tuple[tuple[str, ...], list[float], float]] = [
+        (("whisper", "murmur", "hushed", "under breath", "sotto"), [0.0, 0.0, 0.05, 0.2, 0.0, 0.3, 0.0, 0.3], 0.55),
+        (("furious", "rage", "enraged", "scream", "yell", "shout", "livid", "snarl", "snapped", "barked", "hostile", "venom", "angry", "anger"), [0.0, 0.85, 0.0, 0.0, 0.1, 0.0, 0.05, 0.0], 0.85),
+        (("disgust", "scorn", "contempt", "sneer", "scoff", "revolted"), [0.0, 0.2, 0.0, 0.0, 0.75, 0.05, 0.0, 0.0], 0.8),
+        (("frantic", "panic", "desperate", "urgent", "urgency", "breathless", "plead", "beg", "hurried", "rushed"), [0.0, 0.3, 0.0, 0.4, 0.0, 0.0, 0.3, 0.0], 0.85),
+        (("sarcas", "mock", "smirk", "teas", "playful", "wry", "ironic", "chuckl", "laugh", "giggle", "amused", "flirt", "grin", "sardonic", "cheerful", "excited"), [0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0], 0.8),
+        (("sob", "weep", "cry", "grief", "heartbroken", "despair", "mourn", "sorrow", "sad", "bittersweet", "resign", "weary", "tired", "exhaust", "defeat", "groan", "sigh", "hurt", "regret"), [0.0, 0.0, 0.75, 0.0, 0.0, 0.2, 0.0, 0.0], 0.7),
+        (("terrif", "afraid", "fear", "scared", "dread", "tense", "nervous", "anxious", "hesita", "stammer", "uncertain", "wary", "suspicio", "annoy", "irritat", "frustrat", "bitter", "defiant", "sharp", "cold", "stern", "reluctan", "awkward", "fluster"), [0.0, 0.2, 0.0, 0.55, 0.0, 0.1, 0.15, 0.0], 0.8),
+        (("shock", "startl", "surpris", "disbelief", "gasp"), [0.1, 0.0, 0.0, 0.15, 0.0, 0.0, 0.75, 0.0], 0.8),
+    ]
+    for cues, vec, alpha in rules:
+        if any(c in text for c in cues):
+            return vec, alpha
+    return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.85], 0.5
+
+
 def _synthesize_paths(payload: dict[str, Any]) -> str:
     tts = STATE["tts"]
     text = (payload.get("text") or "").strip()
@@ -260,12 +279,14 @@ def _synthesize_paths(payload: dict[str, Any]) -> str:
             if key in payload and payload[key] is not None:
                 kwargs[key] = payload[key]
 
-        # If emo_text requested but 2.5 without qwen emo, fall back to calm vector.
+        # If emo_text requested but 2.5 without qwen emo, map free-text cues to an
+        # expressive emotion vector instead of collapsing every mood to calm.
         if kwargs.get("use_emo_text") and STATE["version"] == "2.5" and not STATE["use_qwen_emo"]:
+            emo_txt = str(kwargs.pop("emo_text", "") or "").casefold()
             kwargs.pop("use_emo_text", None)
-            kwargs.pop("emo_text", None)
-            kwargs.setdefault("emo_vector", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.85])
-            kwargs.setdefault("emo_alpha", 0.5)
+            vec, default_alpha = _emo_vector_from_free_text(emo_txt)
+            kwargs.setdefault("emo_vector", vec)
+            kwargs.setdefault("emo_alpha", default_alpha)
 
         with LOCK:
             tts.infer(**kwargs)

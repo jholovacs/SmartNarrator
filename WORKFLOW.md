@@ -83,7 +83,7 @@ In the **Beat** panel on the right:
 
 - **TTS text**: what the voice engine reads. Fix pronunciation (spell names phonetically), drop stray punctuation, or trim text that shouldn't be spoken. The manuscript is never changed.
 - **Split at cursor**: place the caret in the TTS text and split the beat in two. Use it when narration and dialogue, or two speakers, ended up in one beat.
-- **Merge with next**: join this beat with the following one.
+- **Merge with next**: join this beat with the following one. If the result would be over 30 words, a warning asks you to confirm, because long beats are what crash the speech server (see below).
 - **Pause after (ms)**: extra silence after the beat, such as a dramatic pause or a scene break.
 
 Edits save automatically. After a split or merge, check the speaker on both resulting beats.
@@ -94,6 +94,8 @@ Analysis keeps beats short: a paragraph longer than about 20 words becomes sever
 smartnarrator split-long-beats <job_id> --dry-run   # report only
 smartnarrator split-long-beats <job_id>             # optional: --max-words 25
 ```
+
+Beats also never begin or end on whitespace or quotation marks, and a beat with nothing speakable left is deleted. New analysis does this automatically; for an older project run `smartnarrator trim-beats <job_id>` (also has `--dry-run`).
 
 ## 5. Attribute beats for voice generation
 
@@ -163,8 +165,9 @@ To cast everything at once, use **Compile all specs** and **Render takes for all
 ## 7. Preview the segments
 
 - **One beat**: on **Proof**, use **Play**, **Replay**, **Prev** and **Next**, or the keyboard: Space plays or pauses, ← and → step between beats, and O marks the beat OK. After changing a beat, click **Re-synth** to regenerate its audio.
-- **Everything not yet synthesized**: click **Synthesize** on **Pipeline**. Beats that already have audio are skipped unless you force a rebuild (see step 8).
-- **Listening straight through**: on **Finishing**, the **Dry Run** player plays beat audio in story order.
+- **Everything not yet synthesized**: click **Synthesize** on **Pipeline**. Beats that already have audio are skipped.
+- **Everything, from scratch**: click **Re-synth everything** on **Pipeline** (for example after changing voices or reference clips). It runs in the background and takes you to the Pipeline progress bar; you can keep proofing or switch tabs, and **Cancel** stops it.
+- **Listening straight through**: on **Finishing**, the **Dry Run** player plays beat audio in story order and shows the full text and speaker of the beat being played under its buttons.
   - When something sounds wrong, click **Pause**, then **Open in Proof**, and fix and re-synth that beat.
   - Back on Finishing, **Resume from here** continues from where you stopped.
 - **Script read-through**: **Generate Script** on Finishing produces an acting script, with spoken lines and stage directions from mood and delivery. It's a quick way to review attribution before any audio exists, and **Download** saves a copy.
@@ -173,7 +176,7 @@ To cast everything at once, use **Compile all specs** and **Render takes for all
 
 1. **Sign off each beat.** When a beat is right, click **Mark OK** (or press O) on **Proof**. *Inspection* on Finishing counts how many beats are signed off. Choose *Unproofed only* in the beat filter to find the remaining ones.
 2. **Finish proofing.** Once every speakable beat is Mark OK, the **Finish proofing** button in the header unlocks. Click it to record that proofing is complete for the project.
-3. **Build Audio.** On **Finishing**, **Build Audio** re-synthesizes every speakable beat with the final voices and settings. It stays disabled until every beat is Mark OK.
+3. **Build Audio.** On **Finishing**, **Build Audio** re-synthesizes every speakable beat with the final voices and settings, as a background task shown on the Pipeline progress bar. It stays disabled until every beat is Mark OK.
 4. **Build Audiobook.** **Build Audiobook** assembles the beat audio in order and normalizes loudness to audiobook levels (-23 LUFS) in two passes. The result is a single MP3; click **Download MP3** when it's done. Tick *Keep chapter WAVs* if you also want the per-chapter files.
 
 From the CLI, the equivalent steps are:
@@ -189,4 +192,5 @@ uv run smartnarrator master <job_id>              # chapter masters (add --m4b f
 
 - **A task looks stuck.** Open **Pipeline** to see the live log, or click **Pipeline log** in the progress bar. **Cancel** stops the task, and every step can be resumed.
 - **Takes or synthesis fail on a remote server.** Make sure the IndexTTS (:9880) and VoiceDesign (:9881) servers are running. See [PREREQUISITES.md](PREREQUISITES.md#running-the-tts-engines-on-another-machine).
+- **The speech server keeps restarting during synthesis.** A long beat can make it run out of memory, and macOS then kills it; synthesis waits for the restart and retries, but the same beat will crash it again. Run `smartnarrator split-long-beats <job_id>`, or split the beat by hand on **Proof**. Lowering `tts.max_chunk_chars` in `config.yaml` also shortens each request.
 - **The Director gives no answer for a beat.** Beats without quoted speech are skipped on purpose. For other beats, use **Re-run director**, or rerun the audit (finished beats are reused).

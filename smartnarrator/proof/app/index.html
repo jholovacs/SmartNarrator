@@ -329,7 +329,6 @@
         <h3>Dry Run</h3>
         <p class="hint">Play beat WAVs in order. Pause if something sounds wrong, open that beat in Proof, fix, re-synth, then resume.</p>
         <audio id="dryPlayer" controls class="dry-player"></audio>
-        <p id="dryNowPlaying" class="finish-stat">—</p>
         <div class="row">
           <button type="button" id="btnDryPrev" title="Previous beat">Prev</button>
           <button type="button" id="btnDryPlay">Play</button>
@@ -338,6 +337,10 @@
           <button type="button" id="btnDryStop">Stop</button>
           <button type="button" id="btnDryOpen">Open in Proof</button>
           <button type="button" id="btnDryResume">Resume from here</button>
+        </div>
+        <div id="dryNow" class="dry-now">
+          <p id="dryNowMeta" class="dry-now-meta"></p>
+          <p id="dryNowPlaying" class="dry-now-text">—</p>
         </div>
         <p class="hint">← → while Finishing is focused (not in a text field) also steps beats.</p>
       </section>
@@ -383,7 +386,8 @@
           <label class="check"><input type="checkbox" id="auditRedo" /> redo audit</label>
           <button type="button" id="btnTaskCast" data-action="cast-voices" title="smartnarrator cast-voices --job JOB">Cast voices</button>
           <label class="check"><input type="checkbox" id="castDryRun" checked /> dry run</label>
-          <button type="button" id="btnTaskSynth" data-action="synth" title="smartnarrator synth JOB">Synthesize</button>
+          <button type="button" id="btnTaskSynth" data-action="synth" title="smartnarrator synth JOB (only beats without current audio)">Synthesize</button>
+          <button type="button" id="btnTaskResynthAll" data-action="synth" title="smartnarrator synth JOB --force (every beat, runs in the background)">Re-synth everything</button>
           <button type="button" id="btnTaskMaster" data-action="master" title="smartnarrator master JOB">Master</button>
           <label class="check"><input type="checkbox" id="masterSkipProof" /> skip proof</label>
         </div>

@@ -823,3 +823,42 @@ def test_stale_22050_render_invalidated_and_keep_chapter_wavs(tmp_path: Path) ->
     assert book_mp3.is_file()
     assert not ch_wav.is_file()
     assert parts_json.is_file()
+
+
+def test_refprep_compacts_pauses_and_derives_unvoiced_whisper(tmp_path: Path) -> None:
+    import numpy as np
+    from smartnarrator.audio.refprep import prepare_slot_reference_clips
+
+    sr = 24000
+    t = np.arange(int(sr * 0.5), dtype=np.float32) / sr
+    # Voiced harmonic signal + 700ms dramatic silence + voiced signal (1.7s total).
+    voiced = 0.25 * (np.sin(2 * np.pi * 180 * t) + 0.5 * np.sin(2 * np.pi * 360 * t))
+    gap = np.zeros(int(sr * 0.7), dtype=np.float32)
+    full = np.concatenate([voiced, gap, voiced])
+    take = tmp_path / "take_1.wav"
+    pcm = (np.clip(full, -1, 1) * 32767).astype(np.int16).tobytes()
+    write_wav_pcm(take, pcm, nchannels=1, sampwidth=2, framerate=sr)
+
+    slot_dir = tmp_path / "slot"
+    out = prepare_slot_reference_clips(take, slot_dir)
+    assert "neutral" in out and "whisper" in out
+    with wave.open(out["neutral"], "rb") as wf:
+        neutral_dur = wf.getnframes() / wf.getframerate()
+    # 700ms internal pause compacted down to ~150ms.
+    assert 1.1 <= neutral_dur <= 1.25
+
+    # Whisper routing uses the derived whisper clip with no voiced emo_vector mixed in.
+    res = resolve_reference_clip(
+        reference_audio_path=out["neutral"],
+        tenor_mood_tone="whisper",
+        delivery_notes={"whisper": True},
+    )
+    assert res.bucket == "whisper" and res.matched_mood_clip is True
+    assert Path(res.path) == (slot_dir / "whisper.wav").resolve()
+    emo = build_emotion_controls(
+        tenor_mood_tone="whisper",
+        delivery_notes={"whisper": True, "pace": "slow"},
+        matched_mood_clip=True,
+    )
+    assert "emo_vector" not in emo
+    assert emo["emo_alpha"] == 0.0

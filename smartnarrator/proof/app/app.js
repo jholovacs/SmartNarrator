@@ -255,6 +255,7 @@
     const dry = dryRunBeats();
     const beat = dry[state.dryIndex];
     if (!beat) {
+      $("dryNowMeta").textContent = "";
       $("dryNowPlaying").textContent = dry.length
         ? "—"
         : "No beat audio yet — Build Audio first.";
@@ -262,8 +263,9 @@
     }
     const speaker =
       beat.speaker?.canonical_name || beat.speaker_label || beat.beat_type || "?";
-    const preview = (beat.tts_ready_text || beat.raw_text || "").trim().slice(0, 100);
-    $("dryNowPlaying").textContent = `#${state.dryIndex + 1}/${dry.length} · ${speaker} — ${preview}`;
+    $("dryNowMeta").textContent = `#${state.dryIndex + 1} / ${dry.length} · ${speaker}`;
+    // The whole beat, never truncated.
+    $("dryNowPlaying").textContent = (beat.tts_ready_text || beat.raw_text || "").trim();
   }
 
   function refOptions(selectedPath, placeholder = "— choose reference —", slotSlug = "") {
@@ -573,7 +575,7 @@
         c.voice_engine || "—"
       )} · profile v${escapeHtml(String(c.voice_version ?? "?"))}</span></h4>
       <div class="preview-row">
-        <label>Preview mood
+        <label>Preview mood${pinnedEmo ? ' <span class="sub">(static vector pinned in Advanced)</span>' : ""}
           <select data-preview-mood>
             ${buckets
               .map(
@@ -1648,7 +1650,14 @@
     const running = Boolean(data.running);
     $("taskDot").hidden = !running;
     $("btnTaskCancel").disabled = !running;
-    for (const id of ["btnTaskResume", "btnTaskAudit", "btnTaskCast", "btnTaskSynth", "btnTaskMaster"]) {
+    for (const id of [
+      "btnTaskResume",
+      "btnTaskAudit",
+      "btnTaskCast",
+      "btnTaskSynth",
+      "btnTaskResynthAll",
+      "btnTaskMaster",
+    ]) {
       if ($(id)) $(id).disabled = running || !state.activeJob;
     }
     if ($("btnDirAuditStory")) $("btnDirAuditStory").disabled = running || !state.activeJob;
@@ -1894,12 +1903,19 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  async function buildAudio() {
-    const data = await api("/api/build-audio", { method: "POST", body: "{}" });
-    $("buildAudioStatus").textContent = `Built · processed ${data.processed || 0}, purged ${
-      data.deleted_nonspeech || 0
-    }`;
-    await loadJob();
+  // Force re-synthesis of every beat as a background task; the page stays usable and
+  // the Pipeline tab shows progress (Cancel works there too).
+  async function resynthEverything(what) {
+    const n = speakableBeats().length;
+    const ok = await askDialog({
+      title: "Re-synthesize every beat?",
+      html: `<p>This regenerates audio for all <strong>${n}</strong> beats with the current voices, moods and text. It runs in the background and can take a while; you can keep working and watch progress on the Pipeline tab.</p>`,
+      okLabel: "Re-synth everything",
+    });
+    if (!ok) return;
+    if (!(await confirmDirectorReviewed(what))) return;
+    await startTask("synth", { force: true });
+    setTab("pipeline");
   }
 
   async function buildAudiobook() {
@@ -1929,6 +1945,7 @@
   function playDryAt(index) {
     const dry = dryRunBeats();
     if (!dry.length) {
+      $("dryNowMeta").textContent = "";
       $("dryNowPlaying").textContent = "No beat audio yet — Build Audio first.";
       return;
     }
@@ -2006,6 +2023,7 @@
     const next = state.dryIndex + 1;
     if (next >= dry.length) {
       stopDryRun();
+      $("dryNowMeta").textContent = "";
       $("dryNowPlaying").textContent = "Dry run complete.";
       return;
     }
@@ -2047,7 +2065,7 @@
       pitch: 0,
       emotion_baseline: card.querySelector("[data-baseline]").value.trim() || "calm",
       engine_params: {
-        emo_alpha: Number(card.querySelector("[data-emo-alpha]").value),
+        emo_alpha: pinEmo ? Number(card.querySelector("[data-emo-alpha]").value) : null,
         duration_factor: durationFactor,
         lang: (card.querySelector("[data-lang]").value || "EN").toUpperCase(),
         emo_vector: pinEmo ? emo : null,
@@ -2109,15 +2127,31 @@
     if (!fallbackRef && !Object.keys(mergedBank).length) {
       throw new Error("Choose a primary or mood reference clip first");
     }
+    const defaultMood = body.is_narrator ? "calm" : "neutral";
     const previewMood =
-      card.querySelector("[data-preview-mood]")?.value ||
-      (body.is_narrator ? "calm" : "neutral");
+      card.querySelector("[data-preview-mood]")?.value || defaultMood;
+    const pinChecked = Boolean(card.querySelector("[data-pin-emo]")?.checked);
+    // Let the Preview mood selector actually preview that mood even if a static
+    // vector was pinned under Advanced controls; warn so the user knows to unpin.
+    const previewParams = { ...body.engine_params };
+    if (previewMood !== defaultMood || !pinChecked) {
+      delete previewParams.emo_vector;
+      delete previewParams.emo_alpha;
+    }
     const deliveryNotes =
       previewMood === "whisper"
         ? { whisper: true, intensity: "low", pace: "slow" }
         : previewMood === "angry" || previewMood === "urgent"
-          ? { intensity: "high", pace: previewMood === "urgent" ? "fast" : "moderate" }
-          : {};
+          ? {
+              intensity: "high",
+              pace: previewMood === "urgent" ? "fast" : "moderate",
+              shout: previewMood === "angry",
+            }
+          : previewMood === "sad"
+            ? { intensity: "medium", pace: "slow" }
+            : previewMood === "tense" || previewMood === "amused"
+              ? { intensity: "medium" }
+              : {};
     const line = (card.querySelector("[data-preview-text]")?.value || "").trim();
     const preview = $("voicePreview");
     const appliedEl = $("previewApplied");
@@ -2134,7 +2168,7 @@
         speed: body.speed,
         pitch: 0,
         emotion_baseline: body.emotion_baseline,
-        engine_params: body.engine_params,
+        engine_params: previewParams,
         tenor_mood_tone: previewMood,
         delivery_notes: deliveryNotes,
         text: line || undefined,
@@ -2147,7 +2181,13 @@
     const url = URL.createObjectURL(blob);
     preview._blobUrl = url;
     preview.src = url;
-    const notes = (data.notes || []).join("\n");
+    const noteLines = [...(data.notes || [])];
+    if (pinChecked) {
+      noteLines.push(
+        "Note: 'Pin a static emotion vector' is checked in Advanced controls — uncheck it and Save voice so story beats modulate by mood too."
+      );
+    }
+    const notes = noteLines.join("\n");
     appliedEl.textContent =
       `mood: ${data.mood_bucket || previewMood} (${data.ref_source || "primary"})\n` +
       `clip: ${data.reference_audio_path || ""}\n` +
@@ -2320,6 +2360,30 @@
         ? "Split — one side had nothing speakable left (only quotes or punctuation), so it was deleted."
         : "Split — set speakers if needed, then Re-synth both sides"
     );
+  }
+
+  // Matches the ~20-word beat target plus the splitter's slack; longer requests can exhaust
+  // the speech server's memory.
+  const MERGE_WARN_WORDS = 30;
+
+  async function confirmMerge() {
+    const beat = currentBeat();
+    if (!beat) return false;
+    const i = state.beats.findIndex((b) => b.id === beat.id);
+    const next = i >= 0 ? state.beats[i + 1] : null;
+    if (!next) return true;
+    const spoken = (b) => (b.tts_ready_text || b.raw_text || "").trim();
+    const words = wordCount(`${spoken(beat)} ${spoken(next)}`);
+    if (words <= MERGE_WARN_WORDS) return true;
+    const ok = await askDialog({
+      title: "Merged beat would be long",
+      html: `<p>These two beats together are <strong>${words} words</strong>. Beats are kept to about 20 words because one long request can use up the speech server's memory and crash it.</p>
+        <p>If you merge anyway, synthesis breaks the beat into shorter requests and joins the audio, but those joins can sound less natural than two beats, and a long beat is slower to proof and re-synth.</p>
+        <p>Keep them as two beats unless they really belong together (for example, one speaker mid-sentence).</p>`,
+      okLabel: "Merge anyway",
+      danger: true,
+    });
+    return Boolean(ok);
   }
 
   async function doMerge() {
@@ -2663,6 +2727,7 @@
     btnTaskSynth: async () => {
       if (await confirmDirectorReviewed("Synthesis")) await startTask("synth");
     },
+    btnTaskResynthAll: () => resynthEverything("Re-synthesis"),
     btnTaskMaster: () => startTask("master", { skip_proof: $("masterSkipProof").checked }),
   };
   for (const [id, run] of Object.entries(taskButtons)) {
@@ -2696,13 +2761,10 @@
   $("btnGenScript").onclick = () =>
     withBusy(generateScript, { title: "Generating script…" });
   $("btnDownloadScript").onclick = () => downloadScript();
-  $("btnBuildAudio").onclick = async () => {
-    if (!(await confirmDirectorReviewed("Build Audio"))) return;
-    await withBusy(buildAudio, {
-      title: "Building audio…",
-      detail: "Force re-synthesizing all speakable beats via IndexTTS.",
-    });
-  };
+  $("btnBuildAudio").onclick = () =>
+    resynthEverything("Build Audio").catch((err) =>
+      setStatus(String(err.message || err))
+    );
   $("btnBuildBook").onclick = () =>
     withBusy(buildAudiobook, {
       title: "Building audiobook MP3…",
@@ -2957,7 +3019,9 @@
       detail: "Saving delivery params, then calling IndexTTS for this line.",
     });
   $("btnSplit").onclick = () => withBusy(doSplit, { title: "Splitting beat…" });
-  $("btnMerge").onclick = () => withBusy(doMerge, { title: "Merging beats…" });
+  $("btnMerge").onclick = async () => {
+    if (await confirmMerge()) withBusy(doMerge, { title: "Merging beats…" });
+  };
   $("btnDirRun").onclick = () =>
     withBusy(runDirector, {
       title: "Asking the director…",

@@ -358,6 +358,14 @@ def finalize_slot_takes(
             entry["error"] = f"normalize failed: {exc}"
             takes.append(entry)
             continue
+        try:
+            from smartnarrator.audio.refprep import compact_reference_silences
+            from smartnarrator.tts.stub import read_wav_duration_ms
+
+            if compact_reference_silences(final) > 0:
+                duration_ms = read_wav_duration_ms(final)
+        except Exception:  # noqa: BLE001
+            pass
         entry.update({"ok": True, "duration_ms": duration_ms, "sample_rate": rate})
         if duration_ms < TAKE_MIN_MS or duration_ms > TAKE_MAX_MS:
             entry["warning"] = (
@@ -404,14 +412,14 @@ def promote_first_take(
     if first is None:
         return {"promoted": False, "reason": "no successful take"}
     src = Path(first["path"])
-    neutral.parent.mkdir(parents=True, exist_ok=True)
-    tmp = neutral.with_suffix(".wav.partial")
-    shutil.copyfile(src, tmp)
-    tmp.replace(neutral)
+    from smartnarrator.audio.refprep import prepare_slot_reference_clips
+
+    clips = prepare_slot_reference_clips(src, slot_dir, overwrite_whisper=False)
     return {
         "promoted": True,
         "take": first["take"],
-        "path": str(neutral.resolve()).replace("\\", "/"),
+        "path": clips["neutral"],
+        "whisper_path": clips.get("whisper"),
     }
 
 

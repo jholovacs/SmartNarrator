@@ -75,6 +75,27 @@ def split_for_tts(text: str, max_chars: int) -> list[str]:
     return out
 
 
+def _trim_pcm16_edges(raw: bytes, framerate: int, nchannels: int, *, thresh: int = 180) -> bytes:
+    """Trim leading/trailing silence on 16-bit PCM chunks when speech is present."""
+    import numpy as np
+
+    step = 2 * nchannels
+    if len(raw) < step * 4:
+        return raw
+    samples = np.frombuffer(raw, dtype=np.int16)
+    if nchannels > 1:
+        mono = np.abs(samples.reshape(-1, nchannels)).max(axis=1)
+    else:
+        mono = np.abs(samples)
+    active = np.flatnonzero(mono > thresh)
+    if active.size == 0:
+        return raw  # keep pure-silence test stubs intact
+    pad = int(framerate * 0.025)
+    lo = max(0, int(active[0]) - pad)
+    hi = min(len(mono), int(active[-1]) + 1 + pad)
+    return raw[lo * step : hi * step]
+
+
 def join_wavs(parts: list[Path], dest: Path, *, gap_ms: int = 140) -> None:
     """Concatenate WAV files (same format) into ``dest`` with ``gap_ms`` of silence between."""
     import wave
@@ -91,7 +112,10 @@ def join_wavs(parts: list[Path], dest: Path, *, gap_ms: int = 140) -> None:
                 params.nchannels,
             ):
                 raise IndexTTS2Error("TTS chunks came back in different audio formats")
-            frames.append(wf.readframes(wf.getnframes()))
+            raw = wf.readframes(wf.getnframes())
+            if params.sampwidth == 2 and len(parts) > 1:
+                raw = _trim_pcm16_edges(raw, params.framerate, params.nchannels)
+            frames.append(raw)
     if params is None:
         raise IndexTTS2Error("no audio chunks to join")
     gap = b"\x00" * (int(params.framerate * gap_ms / 1000) * params.sampwidth * params.nchannels)
@@ -133,7 +157,7 @@ class IndexTTS2Synthesizer:
         transfer: str = "auto",
         restart_wait_s: float = 240.0,
         retry_interval_s: float = 10.0,
-        max_chunk_chars: int = 200,
+        max_chunk_chars: int = 260,
         chunk_gap_ms: int = 140,
     ) -> None:
         self.max_chunk_chars = max_chunk_chars

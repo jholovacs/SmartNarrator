@@ -43,6 +43,11 @@ uv run smartnarrator master <job_id>
 uv run smartnarrator synth <job_id> --character jenny --force
 uv run smartnarrator synth <job_id> --beat <beat_id> --force
 uv run smartnarrator master <job_id> --force
+
+# Older projects: trim quote marks from beat edges; split beats over ~20 words
+uv run smartnarrator trim-beats <job_id>
+uv run smartnarrator split-long-beats <job_id>
+uv run smartnarrator director-audit <job_id>   # Director pass over every dialogue beat
 ```
 
 Mastering needs `ffmpeg` on PATH (or `SMARTNARRATOR_FFMPEG`) for loudnorm and M4B. Without it, chapter WAVs are still written via a passthrough backend for local smoke tests.
