@@ -14,7 +14,17 @@ Everything SmartNarrator needs before `make setup`. Run `make check` at any time
 
 `ffmpeg` should be on `PATH`. If it is not, set `SMARTNARRATOR_FFMPEG=/path/to/ffmpeg`; on Windows the usual winget and `C:\ffmpeg\bin` locations are found automatically.
 
-The LLM endpoint is used for manuscript analysis (attribution, director/emotion tagging) and AI voice casting. Any model the server lists under `GET /v1/models` works; 14B-class instruct models are a good baseline. Hosted endpoints that need a key use `llm.api_key` (sent as a Bearer token).
+The LLM endpoint is used for manuscript analysis (attribution, director/emotion tagging), heteronym normalization, Proof Studio's assistant, and AI voice casting. Any model the server lists under `GET /v1/models` works; 14B-class instruct models are a good baseline. Hosted endpoints that need a key use `llm.api_key` (sent as a Bearer token).
+
+To scale horizontally across machines:
+
+- **Different LLM roles on different servers**: set `director.base_url`, `casting.base_url`, `proof.base_url`, or `normalize.llm_base_url` (and optional `api_key` / `model_name`). Any `null` field inherits from `llm`:
+  ```
+  make config FORCE_CONFIG=1 LLM_BASE_URL=http://10.10.26.10:11434/v1 DIRECTOR_BASE_URL=http://10.10.26.11:11434/v1 CASTING_BASE_URL=http://10.10.26.12:11434/v1
+  make check
+  ```
+  Pass `DIRECTOR_BASE_URL=default` (or `CASTING_BASE_URL=default`) to switch a role back to inheriting `llm.base_url`.
+- **Multiple servers for the same role**: pass comma-separated URLs (or a `base_urls:` list in `config.yaml`) when two or more servers host the same model; concurrent calls automatically spread across the least-busy server and fail over on connection errors.
 
 **No `make`?** Each target is one or two commands you can run in PowerShell directly:
 
@@ -82,6 +92,8 @@ make setup
 make config FORCE_CONFIG=1 LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=qwen3:14b
 make check
 
-# 3. Open Proof Studio and ingest a manuscript from the Pipeline tab
+# 3. Open Proof Studio and ingest a manuscript from the Projects tab
 make run            # http://127.0.0.1:8765/
 ```
+
+Then follow [WORKFLOW.md](WORKFLOW.md) for the full process from manuscript to finished audiobook.

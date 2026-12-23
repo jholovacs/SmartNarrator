@@ -19,6 +19,7 @@ from smartnarrator.normalize.heteronyms import (
 )
 from smartnarrator.normalize.rules import Transform, find_rule_transforms
 from smartnarrator.pipeline.machine import BeatStatus, ChunkStatus, transition
+from smartnarrator.textutil import trim_edges
 
 
 def load_lexicon(
@@ -192,7 +193,9 @@ def normalize_beat(
         )
 
     final = merge_transforms(locked, lexicon_tx, rule_tx, llm_tx)
+    # Spoken text never starts or ends on whitespace or a quotation mark.
     tts = apply_transforms(raw, final)
+    tts = trim_edges(tts) or tts
     chash = content_hash_text(tts)
 
     conn.execute("BEGIN IMMEDIATE")

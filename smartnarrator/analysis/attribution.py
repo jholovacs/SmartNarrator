@@ -167,10 +167,11 @@ def overlay_db_speakers(
             """
             SELECT speaker_label FROM audio_beats
             WHERE chapter_id = ? AND chunk_id != ?
-              AND start_offset <= ? AND end_offset >= ?
-            ORDER BY is_user_locked DESC LIMIT 1
+              AND start_offset < ? AND end_offset > ?
+            ORDER BY is_user_locked DESC, start_offset LIMIT 1
             """,
-            (chunk["chapter_id"], chunk["id"], sp["start"], sp["end"]),
+            # Overlap, not containment: beats are trimmed of the span's quotation marks.
+            (chunk["chapter_id"], chunk["id"], sp["end"], sp["start"]),
         ).fetchone()
         if row and row["speaker_label"]:
             sp = {**sp, "speaker": row["speaker_label"], "confidence": HIGH, "evidence": "db"}

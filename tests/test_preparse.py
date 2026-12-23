@@ -481,9 +481,9 @@ def test_runner_preparse_new_names_confirmed_in_one_director_call(tmp_path: Path
     for b in beats:
         assert source[b["start_offset"] : b["end_offset"]] == b["raw_text"]
     by_text = {b["raw_text"]: b for b in beats}
-    assert by_text["“Hello,”"]["speaker_label"] == "mara"
-    assert by_text["“You’re late,”"]["speaker_label"] == "jonas"
-    sorry = by_text["“Sorry.”"]
+    assert by_text["Hello,"]["speaker_label"] == "mara"
+    assert by_text["You’re late,"]["speaker_label"] == "jonas"
+    sorry = by_text["Sorry."]
     assert sorry["speaker_label"] == "mara"
     assert sorry["tenor_mood_tone"] == "sheepish"
     assert json.loads(sorry["delivery_notes"])["hesitation"] is True
@@ -510,9 +510,9 @@ def test_runner_director_rejects_unknown_ids_then_falls_back(tmp_path: Path) -> 
     assert result["failed"] == 0
     beats = {b["raw_text"]: b for b in _beats(work, job_id)}
     # The rejected reply is not patched; unconfirmed new names fall back to unknown.
-    assert beats["“Hello,”"]["speaker_label"] == "unknown"
-    assert beats["“You’re late,”"]["speaker_label"] == "unknown"
-    assert beats["“Sorry.”"]["speaker_label"] == "unknown"
+    assert beats["Hello,"]["speaker_label"] == "unknown"
+    assert beats["You’re late,"]["speaker_label"] == "unknown"
+    assert beats["Sorry."]["speaker_label"] == "unknown"
     conn = connect(repos.job_db_path(work, job_id))
     try:
         keys = {r["entity_key"] for r in conn.execute("SELECT entity_key FROM characters")}
@@ -545,7 +545,7 @@ def test_runner_preparse_respects_locked_beats_on_rerun(tmp_path: Path) -> None:
 
     conn = connect(repos.job_db_path(work, job_id))
     hello = conn.execute(
-        "SELECT * FROM audio_beats WHERE raw_text = ?", ("“Hello,”",)
+        "SELECT * FROM audio_beats WHERE raw_text = ?", ("Hello,",)
     ).fetchone()
     conn.execute(
         "UPDATE audio_beats SET is_user_locked = 1, tenor_mood_tone = 'locked_mood', "

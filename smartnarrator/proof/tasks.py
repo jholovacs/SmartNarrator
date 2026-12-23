@@ -18,7 +18,7 @@ from typing import Any, Callable
 from smartnarrator.ids import new_id
 from smartnarrator.log import utc_now
 
-ACTIONS = ("ingest", "resume", "cast-voices", "synth", "master")
+ACTIONS = ("ingest", "resume", "cast-voices", "synth", "master", "director-audit")
 INGEST_SUFFIXES = (".txt", ".md", ".epub")
 _TAIL_MAX = 4000
 _JOB_ID_RE = re.compile(r'"job_id"\s*:\s*"([^"]+)"')
@@ -26,6 +26,14 @@ RUNS_FILE = "runs.jsonl"
 LOG_DIR = "_ui_logs"
 _EXC_LINE_RE = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt|Warning)\b.*")
 _PROBLEM_RE = re.compile(r"error|failed|refused|timed out|timeout|cannot|not found", re.I)
+_PREFIX_RE = re.compile(r"^\[smartnarrator\]\s*", re.I)
+_AUDIT_INIT_RE = re.compile(r"director-audit\s+—\s+(\d+)/(\d+)\s+beats\s+\((\d+)\s+cached", re.I)
+_AUDIT_STEP_RE = re.compile(r"director-audit\s+—\s+beat\s+(\d+)/(\d+)", re.I)
+_CHUNK_RE = re.compile(r"Pass\s+(1|2)\s+(starting|done|FAILED)\s+—\s+chunk\s+(\d+)/(\d+)", re.I)
+_SYNTH_RE = re.compile(r"synth\s+—\s+beat\s+(\d+)/(\d+)", re.I)
+_MASTER_RE = re.compile(r"master\s+—\s+chapter\s+(\d+)/(\d+)", re.I)
+_CAST_RE = re.compile(r"casting\s+—\s+slot\s+(\d+)/(\d+)", re.I)
+_VD_RE = re.compile(r"voicedesign\s+—\s+take\s+(\d+)/(\d+)", re.I)
 
 
 class TaskError(ValueError):
@@ -67,6 +75,9 @@ class CliTask:
             "log_path": str(self.log_path),
             "error": summarize_failure(lines, self.status),
             "line_count": len(lines),
+            "progress": parse_task_progress(
+                lines, started_at=self.started_at, ended_at=self.ended_at, status=self.status
+            ),
             "tail": lines[-tail:] if tail > 0 else [],
         }
 
@@ -114,6 +125,103 @@ def _duration_s(started: str | None, ended: str | None) -> float | None:
     except (TypeError, ValueError):
         return None
     return max(0.0, (b - a).total_seconds())
+
+
+def parse_task_progress(
+    lines: list[str],
+    *,
+    started_at: str | None = None,
+    ended_at: str | None = None,
+    status: str = "running",
+) -> dict[str, Any]:
+    """Extract structured `done/total`, `%`, elapsed and ETA from CLI log lines."""
+    elapsed_s = _duration_s(started_at, ended_at or utc_now()) or 0.0
+    unit = ""
+    total: int | None = None
+    current: int | None = None
+    done_f = 0.0
+    baseline = 0.0
+    detail = ""
+
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("$ "):
+            continue
+        cleaned = _PREFIX_RE.sub("", s)
+        # Skip raw JSON summary braces at the very end when picking human detail.
+        if cleaned not in ("{", "}") and not cleaned.startswith('"'):
+            detail = cleaned[:200]
+
+        m = _AUDIT_INIT_RE.search(s)
+        if m:
+            unit = "beats"
+            current = int(m.group(1))
+            total = int(m.group(2))
+            baseline = float(m.group(3))
+            done_f = float(m.group(1))
+            continue
+        m = _AUDIT_STEP_RE.search(s)
+        if m:
+            unit = "beats"
+            current = int(m.group(1))
+            total = int(m.group(2))
+            done_f = float(current)
+            continue
+        m = _CHUNK_RE.search(s)
+        if m:
+            unit = "chunks"
+            stage_num, phase, k_s, n_s = m.group(1), m.group(2).lower(), m.group(3), m.group(4)
+            current = int(k_s)
+            total = int(n_s)
+            if stage_num == "1" and phase == "starting":
+                done_f = float(current - 1)
+            elif stage_num == "1" or (stage_num == "2" and phase == "starting"):
+                done_f = float(current) - 0.5
+            else:
+                done_f = float(current)
+            continue
+        for pat, pat_unit, finished_step in (
+            (_SYNTH_RE, "beats", False),
+            (_MASTER_RE, "chapters", False),
+            (_CAST_RE, "slots", False),
+            (_VD_RE, "takes", True),
+        ):
+            m = pat.search(s)
+            if m:
+                if unit and unit != pat_unit:
+                    baseline = 0.0
+                unit = pat_unit
+                current = int(m.group(1))
+                total = int(m.group(2))
+                done_f = float(current if finished_step else current - 1)
+                break
+
+    if status == "succeeded" and total is not None and total > 0:
+        done_f = float(total)
+        current = total
+
+    done: int | None = int(done_f) if total is not None else None
+    pct: float | None = None
+    eta_s: int | None = None
+    if total is not None and total > 0:
+        pct = round(min(100.0, max(0.0, 100.0 * done_f / total)), 1)
+        if status == "running" and done_f < total:
+            work_done = done_f - baseline
+            if work_done >= 0.5 and elapsed_s >= 0.5:
+                eta_s = max(1, round((elapsed_s / work_done) * (total - done_f)))
+        elif status == "succeeded":
+            eta_s = 0
+
+    return {
+        "done": done,
+        "current": current,
+        "total": total,
+        "pct": pct,
+        "unit": unit,
+        "detail": detail,
+        "elapsed_s": round(elapsed_s, 1),
+        "eta_s": eta_s,
+    }
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -209,6 +317,12 @@ class CliTaskRunner:
                     argv.append("--dry-run")
                 if opts.get("recompile"):
                     argv.append("--recompile")
+            elif action == "director-audit":
+                argv += ["director-audit", job_id]
+                if opts.get("redo"):
+                    argv.append("--redo")
+                if opts.get("workers"):
+                    argv += ["--workers", str(int(opts["workers"]))]
             else:
                 argv += [action, job_id]
                 if action in ("synth", "master") and opts.get("force"):

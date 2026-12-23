@@ -6,22 +6,12 @@ import json
 import re
 from typing import Any
 
-from smartnarrator.textutil import is_speakable_text
-
-_EDGE_QUOTES = frozenset("\"'“”‘’«»‹›")
+from smartnarrator.textutil import is_speakable_text, trim_edges
 
 
 def clean_spoken_line(text: str | None) -> str:
     """Strip whitespace and leading/trailing quotation marks."""
-    if not text:
-        return ""
-    s = str(text).strip()
-    while s and (s[0] in _EDGE_QUOTES or s[-1] in _EDGE_QUOTES):
-        if s and s[0] in _EDGE_QUOTES:
-            s = s[1:].lstrip()
-        if s and s[-1] in _EDGE_QUOTES:
-            s = s[:-1].rstrip()
-    return s.strip()
+    return trim_edges(str(text)) if text else ""
 
 
 def stage_direction(beat: dict[str, Any]) -> str:

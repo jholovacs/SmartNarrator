@@ -105,15 +105,16 @@ def propose_fix(
                 )
             return errs
 
-        client = HttpLlmClient(cfg.llm)
+        pcfg = cfg.llm_for("proof")
+        client = HttpLlmClient(pcfg)
         try:
             parsed, raw = schema_call(
                 client,
                 system=_system_prompt(),
                 user=json.dumps(user_payload, ensure_ascii=False, indent=2),
                 schema=PROOF_FIX_SCHEMA,
-                json_mode=cfg.llm.json_mode,
-                max_retries=cfg.llm.max_retries,
+                json_mode=pcfg.json_mode,
+                max_retries=pcfg.max_retries,
                 guard=guard,
             )
             status = "valid"

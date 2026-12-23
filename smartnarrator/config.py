@@ -15,9 +15,30 @@ DEFAULT_CONFIG_PATHS = (
 )
 
 
+JSON_MODES = ("schema", "json_object", "prompt_only")
+LLM_ROLES = ("default", "analysis", "director", "casting", "normalize", "proof")
+
+
+def _normalize_endpoints(
+    base_url: str | None,
+    base_urls: tuple[str, ...] | list[str] = (),
+) -> tuple[str, ...]:
+    """Ordered, deduplicated `/v1` base URLs from `base_urls` or comma-split `base_url`."""
+    raw_items: list[str] = list(base_urls) if base_urls else (str(base_url or "").split(","))
+    seen: dict[str, None] = {}
+    for item in raw_items:
+        cleaned = str(item or "").strip().rstrip("/")
+        if cleaned:
+            seen.setdefault(cleaned, None)
+    return tuple(seen.keys())
+
+
 @dataclass(frozen=True)
 class LlmConfig:
     base_url: str = "http://localhost:11434/v1"
+    # Optional pool of OpenAI-compatible `/v1` endpoints hosting `model_name`.
+    # Concurrent calls distribute across them (least-in-flight + round-robin).
+    base_urls: tuple[str, ...] = ()
     model_name: str = "llama3.2"
     num_ctx: int = 8192
     temperature: float = 0.0
@@ -30,8 +51,60 @@ class LlmConfig:
     def __post_init__(self) -> None:
         temp = min(0.1, max(0.0, float(self.temperature)))
         object.__setattr__(self, "temperature", temp)
-        if self.json_mode not in {"schema", "json_object", "prompt_only"}:
+        if self.base_urls is None:
+            object.__setattr__(self, "base_urls", ())
+        elif isinstance(self.base_urls, list):
+            object.__setattr__(self, "base_urls", tuple(str(x) for x in self.base_urls))
+        if self.json_mode not in JSON_MODES:
             raise ValueError(f"invalid llm.json_mode: {self.json_mode}")
+        if not _normalize_endpoints(self.base_url, self.base_urls):
+            raise ValueError("llm.base_url (or base_urls) must contain at least one URL")
+
+    @property
+    def endpoints(self) -> tuple[str, ...]:
+        """All configured `/v1` base URLs for this LLM role (at least one)."""
+        return _normalize_endpoints(self.base_url, self.base_urls)
+
+
+@dataclass(frozen=True)
+class LlmRoleConfig:
+    """Optional per-role LLM server/model override; `None` fields inherit from `llm`."""
+
+    base_url: str | None = None
+    base_urls: tuple[str, ...] = ()
+    api_key: str | None = None
+    model_name: str | None = None
+    num_ctx: int | None = None
+    temperature: float | None = None
+    json_mode: str | None = None
+    timeout_s: float | None = None
+    max_retries: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.base_urls is None:
+            object.__setattr__(self, "base_urls", ())
+        elif isinstance(self.base_urls, list):
+            object.__setattr__(self, "base_urls", tuple(str(x) for x in self.base_urls))
+        if self.json_mode is not None and self.json_mode not in JSON_MODES:
+            raise ValueError(f"invalid role json_mode: {self.json_mode}")
+        if self.temperature is not None and not 0.0 <= float(self.temperature) <= 1.0:
+            raise ValueError("role temperature must be between 0 and 1")
+        if self.max_retries is not None and int(self.max_retries) < 0:
+            raise ValueError("role max_retries must be >= 0")
+
+    def has_server_override(self) -> bool:
+        """True when this role points at its own server/auth/runtime settings."""
+        return any(
+            (
+                bool((self.base_url or "").strip()),
+                bool(self.base_urls),
+                self.api_key is not None,
+                self.num_ctx is not None,
+                self.json_mode is not None,
+                self.timeout_s is not None,
+                self.max_retries is not None,
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -74,6 +147,21 @@ class NormalizeConfig:
         "desert",
         "refuse",
     )
+    # Optional dedicated LLM server/model for heteronym disambiguation; null inherits `llm`.
+    llm_base_url: str | None = None
+    llm_base_urls: tuple[str, ...] = ()
+    llm_api_key: str | None = None
+    llm_model_name: str | None = None
+    llm_timeout_s: float | None = None
+    llm_max_retries: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.llm_base_urls is None:
+            object.__setattr__(self, "llm_base_urls", ())
+        elif isinstance(self.llm_base_urls, list):
+            object.__setattr__(self, "llm_base_urls", tuple(str(x) for x in self.llm_base_urls))
+        if self.llm_max_retries is not None and int(self.llm_max_retries) < 0:
+            raise ValueError("normalize.llm_max_retries must be >= 0")
 
 
 TRANSFER_MODES = ("auto", "path", "upload")
@@ -93,6 +181,10 @@ class TtsConfig:
     # How audio reaches the server: path (shared filesystem), upload (send/receive
     # WAV bytes; works across machines), or auto (upload unless endpoint is localhost).
     transfer: str = "auto"
+    # Long beats (whole paragraphs) are spoken in sentence-sized pieces and joined: a request
+    # of ~300 characters can exhaust memory on the Mac (MPS) TTS server. 0 disables chunking.
+    max_chunk_chars: int = 200
+    chunk_gap_ms: int = 140
 
     def __post_init__(self) -> None:
         if self.transfer not in TRANSFER_MODES:
@@ -149,14 +241,27 @@ class CastingConfig:
     temperature: float = 0.2
     # Retries after the first call; each retry carries the exact validation errors.
     max_retries: int = 1
+    # Optional dedicated server/auth/runtime; null fields inherit from `llm`.
+    base_url: str | None = None
+    base_urls: tuple[str, ...] = ()
+    api_key: str | None = None
+    num_ctx: int | None = None
+    json_mode: str | None = None
+    timeout_s: float | None = None
 
     def __post_init__(self) -> None:
+        if self.base_urls is None:
+            object.__setattr__(self, "base_urls", ())
+        elif isinstance(self.base_urls, list):
+            object.__setattr__(self, "base_urls", tuple(str(x) for x in self.base_urls))
         if not str(self.model_name).strip():
             raise ValueError("casting.model_name must be non-empty")
         if not 0.0 <= float(self.temperature) <= 1.0:
             raise ValueError("casting.temperature must be between 0 and 1")
         if int(self.max_retries) < 0:
             raise ValueError("casting.max_retries must be >= 0")
+        if self.json_mode is not None and self.json_mode not in JSON_MODES:
+            raise ValueError(f"invalid casting.json_mode: {self.json_mode}")
 
 
 @dataclass(frozen=True)
@@ -164,9 +269,47 @@ class PathsConfig:
     work_dir: Path = field(default_factory=lambda: Path("work"))
 
 
+def _resolve_role_llm(base: LlmConfig, role: LlmRoleConfig, *, fallback_model: str | None = None) -> LlmConfig:
+    """Merge an `LlmRoleConfig` over `base`, keeping `base` wherever `role` is unset."""
+    if role.base_urls:
+        base_urls = role.base_urls
+        base_url = (role.base_url or role.base_urls[0]).strip()
+    elif (role.base_url or "").strip():
+        base_url = role.base_url.strip()  # type: ignore[union-attr]
+        base_urls = ()
+    else:
+        base_url = base.base_url
+        base_urls = base.base_urls
+    model = (role.model_name or "").strip() or (fallback_model or "").strip() or base.model_name
+    return LlmConfig(
+        base_url=base_url,
+        base_urls=base_urls,
+        model_name=model,
+        num_ctx=base.num_ctx if role.num_ctx is None else int(role.num_ctx),
+        temperature=base.temperature if role.temperature is None else float(role.temperature),
+        json_mode=base.json_mode if role.json_mode is None else role.json_mode,
+        timeout_s=base.timeout_s if role.timeout_s is None else float(role.timeout_s),
+        max_retries=base.max_retries if role.max_retries is None else int(role.max_retries),
+        api_key=base.api_key if role.api_key is None else role.api_key,
+    )
+
+
+def _redact_llm_dict(d: dict[str, Any]) -> dict[str, Any]:
+    out = dict(d)
+    for key in ("base_urls", "llm_base_urls"):
+        if key in out and isinstance(out[key], tuple):
+            out[key] = list(out[key])
+    for key in ("api_key", "llm_api_key"):
+        if out.get(key):
+            out[key] = "***"
+    return out
+
+
 @dataclass(frozen=True)
 class AppConfig:
     llm: LlmConfig = field(default_factory=LlmConfig)
+    director: LlmRoleConfig = field(default_factory=LlmRoleConfig)
+    proof: LlmRoleConfig = field(default_factory=LlmRoleConfig)
     ingest: IngestConfig = field(default_factory=IngestConfig)
     normalize: NormalizeConfig = field(default_factory=NormalizeConfig)
     tts: TtsConfig = field(default_factory=TtsConfig)
@@ -176,24 +319,67 @@ class AppConfig:
     voicedesign: VoiceDesignConfig = field(default_factory=VoiceDesignConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
 
+    def llm_for(self, role: str = "default") -> LlmConfig:
+        """Resolved `LlmConfig` for `default` | `analysis` | `director` | `casting` | `normalize` | `proof`."""
+        if role in ("default", "analysis"):
+            return self.llm
+        if role == "director":
+            return _resolve_role_llm(
+                self.llm, self.director, fallback_model=self.pipeline.director_model
+            )
+        if role == "casting":
+            role_cfg = LlmRoleConfig(
+                base_url=self.casting.base_url,
+                base_urls=self.casting.base_urls,
+                api_key=self.casting.api_key,
+                model_name=self.casting.model_name,
+                num_ctx=self.casting.num_ctx,
+                temperature=self.casting.temperature,
+                json_mode=self.casting.json_mode,
+                timeout_s=self.casting.timeout_s,
+                max_retries=self.casting.max_retries,
+            )
+            return _resolve_role_llm(self.llm, role_cfg)
+        if role == "normalize":
+            role_cfg = LlmRoleConfig(
+                base_url=self.normalize.llm_base_url,
+                base_urls=self.normalize.llm_base_urls,
+                api_key=self.normalize.llm_api_key,
+                model_name=self.normalize.llm_model_name,
+                timeout_s=self.normalize.llm_timeout_s,
+                max_retries=self.normalize.llm_max_retries,
+            )
+            return _resolve_role_llm(self.llm, role_cfg)
+        if role == "proof":
+            return _resolve_role_llm(self.llm, self.proof)
+        raise ValueError(f"unknown LLM role {role!r}; expected one of {', '.join(LLM_ROLES)}")
+
+    def director_temperature(self) -> float:
+        """Director runs deterministic (0.0) unless `director.temperature` overrides it."""
+        return 0.0 if self.director.temperature is None else float(self.director.temperature)
+
     def to_snapshot(self) -> dict[str, Any]:
         """JSON-serializable snapshot for pipeline_jobs.config_snapshot."""
         return {
-            "llm": self.llm.__dict__,
+            "llm": _redact_llm_dict(self.llm.__dict__),
+            "director": _redact_llm_dict(self.director.__dict__),
+            "proof": _redact_llm_dict(self.proof.__dict__),
             "ingest": {
                 **{k: v for k, v in self.ingest.__dict__.items() if k != "chapter_heading_patterns"},
                 "chapter_heading_patterns": list(self.ingest.chapter_heading_patterns),
                 "scene_break_patterns": list(self.ingest.scene_break_patterns),
                 "frontmatter_title_patterns": list(self.ingest.frontmatter_title_patterns),
             },
-            "normalize": {
-                **{k: v for k, v in self.normalize.__dict__.items() if k != "heteronym_words"},
-                "heteronym_words": list(self.normalize.heteronym_words),
-            },
+            "normalize": _redact_llm_dict(
+                {
+                    **{k: v for k, v in self.normalize.__dict__.items() if k != "heteronym_words"},
+                    "heteronym_words": list(self.normalize.heteronym_words),
+                }
+            ),
             "tts": self.tts.__dict__,
             "mastering": self.mastering.__dict__,
             "pipeline": self.pipeline.__dict__,
-            "casting": self.casting.__dict__,
+            "casting": _redact_llm_dict(self.casting.__dict__),
             "paths": {"work_dir": str(self.paths.work_dir)},
         }
 
@@ -225,7 +411,11 @@ def load_config(path: Path | str | None = None) -> AppConfig:
             raise ValueError("config root must be a mapping")
         raw = loaded
 
-    llm_raw = _section(raw, "llm")
+    llm_raw = dict(_section(raw, "llm"))
+    if llm_raw.get("api_key") is None and "api_key" in llm_raw:
+        llm_raw["api_key"] = ""
+    director_raw = _section(raw, "director")
+    proof_raw = _section(raw, "proof")
     ingest_raw = _section(raw, "ingest")
     normalize_raw = _section(raw, "normalize")
     tts_raw = _section(raw, "tts")
@@ -259,6 +449,14 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         ),
     )
 
+    norm_llm_keys = (
+        "llm_base_url",
+        "llm_base_urls",
+        "llm_api_key",
+        "llm_model_name",
+        "llm_timeout_s",
+        "llm_max_retries",
+    )
     normalize = NormalizeConfig(
         heteronyms=bool(normalize_raw.get("heteronyms", True)),
         numbers=bool(normalize_raw.get("numbers", True)),
@@ -266,12 +464,19 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         heteronym_words=as_tuple(
             "heteronym_words", NormalizeConfig.heteronym_words, normalize_raw
         ),
+        **{k: normalize_raw[k] for k in norm_llm_keys if k in normalize_raw},
     )
 
     work_dir = Path(paths_raw.get("work_dir", "work"))
 
     return AppConfig(
         llm=LlmConfig(**{k: llm_raw[k] for k in LlmConfig.__dataclass_fields__ if k in llm_raw}),
+        director=LlmRoleConfig(
+            **{k: director_raw[k] for k in LlmRoleConfig.__dataclass_fields__ if k in director_raw}
+        ),
+        proof=LlmRoleConfig(
+            **{k: proof_raw[k] for k in LlmRoleConfig.__dataclass_fields__ if k in proof_raw}
+        ),
         ingest=ingest,
         normalize=normalize,
         tts=TtsConfig(**{k: tts_raw[k] for k in TtsConfig.__dataclass_fields__ if k in tts_raw}),

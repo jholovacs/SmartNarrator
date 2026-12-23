@@ -25,6 +25,7 @@
     <nav class="tabs" role="tablist" aria-label="Studio views">
       <button type="button" class="tab active" role="tab" id="tabProjects" aria-selected="true" data-tab="projects">Projects<span id="projectsDot" class="task-dot attention-dot" hidden></span></button>
       <button type="button" class="tab" role="tab" id="tabProof" aria-selected="false" data-tab="proof">Proof</button>
+      <button type="button" class="tab" role="tab" id="tabAttrib" aria-selected="false" data-tab="attrib">Attribution</button>
       <button type="button" class="tab" role="tab" id="tabVoices" aria-selected="false" data-tab="voices">Voices</button>
       <button type="button" class="tab" role="tab" id="tabFinishing" aria-selected="false" data-tab="finishing">Finishing</button>
       <button type="button" class="tab" role="tab" id="tabPipeline" aria-selected="false" data-tab="pipeline">Pipeline<span id="taskDot" class="task-dot" hidden></span></button>
@@ -35,6 +36,20 @@
       <button type="button" id="btnFinish" disabled>Finish proofing</button>
     </div>
   </header>
+
+  <div id="taskBanner" class="task-banner" hidden role="status" aria-live="polite">
+    <div class="task-banner-top">
+      <strong id="taskBannerTitle" class="task-banner-title">Idle</strong>
+      <span id="taskBannerMeta" class="task-banner-meta"></span>
+      <span id="taskBannerDetail" class="task-banner-detail"></span>
+      <div class="task-banner-actions">
+        <button type="button" id="btnBannerPipeline" class="icon-btn" title="Open Pipeline log">Pipeline log</button>
+        <button type="button" id="btnBannerCancel" class="icon-btn" hidden>Cancel</button>
+        <button type="button" id="btnBannerDismiss" class="icon-btn" title="Hide banner" hidden>&times;</button>
+      </div>
+    </div>
+    <div class="bar task-banner-bar"><span id="taskBannerFill"></span></div>
+  </div>
 
   <section id="viewProjects" class="view finishing-view" role="tabpanel" aria-labelledby="tabProjects">
     <div class="finish-panel projects-panel">
@@ -83,6 +98,14 @@
       <div class="rail-head">
         <h2>Beats</h2>
         <label class="check"><input type="checkbox" id="onlyUnproofed" /> Unproofed only</label>
+      </div>
+      <div class="rail-filter-bar">
+        <select id="beatFilter" aria-label="Filter beats">
+          <option value="all">All beats</option>
+          <option value="unproofed">Unproofed only</option>
+          <option value="dir_speaker">Director: speaker differs</option>
+          <option value="dir_any">Director: any difference</option>
+        </select>
       </div>
       <ol id="beatList"></ol>
     </aside>
@@ -163,12 +186,14 @@
       </div>
 
       <h2>Director</h2>
-      <p class="hint">Ask the AI director to look at this line again (speaker, mood, delivery). Nothing changes until you apply it.</p>
-      <label>Hint (optional)
+      <p class="hint">Ask the AI director to look at this line again (speaker, mood, delivery), or audit every dialogue beat in the background. Nothing changes until you apply it.</p>
+      <p id="dirAuditSummary" class="hint dir-audit-summary"></p>
+      <label>Hint (optional, single beat)
         <input id="dirNote" type="text" maxlength="400" placeholder="e.g. Sylvester is answering Jenny here" />
       </label>
       <div class="row">
         <button type="button" id="btnDirRun">Re-run director</button>
+        <button type="button" id="btnDirAuditStory" title="Background CLI task: smartnarrator director-audit">Audit story</button>
       </div>
       <div id="dirResult" class="dir-result" hidden></div>
 
@@ -183,6 +208,58 @@
       <pre id="aiPreview" class="preview"></pre>
       <p id="statusMsg" class="status"></p>
     </aside>
+  </section>
+
+  <section id="viewAttrib" class="view attrib-view" role="tabpanel" aria-labelledby="tabAttrib" hidden>
+    <header class="attrib-intro">
+      <h2>Attribution review</h2>
+      <p class="hint">Once the beats are split correctly, let the director attribute every dialogue beat (who speaks, mood, delivery), apply its values in bulk, then work down this list verifying or correcting each line. Edits here save immediately. Narration beats always use the narrator.</p>
+      <p id="attribSummary" class="finish-stat"></p>
+      <div class="attrib-bar">
+        <div class="row">
+          <button type="button" id="btnAttribRun" class="primary" title="Background task: smartnarrator director-audit">Run director on all dialogue</button>
+          <label class="check"><input type="checkbox" id="attribRedo" /> redo beats already done</label>
+        </div>
+        <div class="row">
+          <span class="sub">Apply director's</span>
+          <label class="check"><input type="checkbox" data-apply-field="speaker" /> speaker</label>
+          <label class="check"><input type="checkbox" data-apply-field="mood" checked /> mood</label>
+          <label class="check"><input type="checkbox" data-apply-field="delivery" checked /> delivery</label>
+          <button type="button" id="btnAttribApplyAll">to every disagreement</button>
+          <button type="button" id="btnAttribApplySel" disabled>to selected</button>
+        </div>
+        <div class="row">
+          <select id="attribFilter" aria-label="Filter dialogue beats">
+            <option value="todo">Not yet reviewed</option>
+            <option value="diff">Director disagrees</option>
+            <option value="speaker">Director disagrees on speaker</option>
+            <option value="applied">Changed by the director</option>
+            <option value="reviewed">Reviewed</option>
+            <option value="all">All dialogue</option>
+          </select>
+          <button type="button" id="btnAttribReviewSel" disabled>Mark selected reviewed</button>
+          <button type="button" id="btnAttribKeepSel" disabled>Keep mine for selected</button>
+          <span id="attribSelCount" class="sub"></span>
+        </div>
+      </div>
+      <p id="attribStatus" class="status"></p>
+    </header>
+    <div class="attrib-table-wrap">
+      <table class="attrib-table">
+        <thead>
+          <tr>
+            <th><input type="checkbox" id="attribSelAll" aria-label="Select all shown" /></th>
+            <th>Line</th>
+            <th>Speaker</th>
+            <th>Mood</th>
+            <th>Delivery</th>
+            <th>Director</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="attribRows"></tbody>
+      </table>
+    </div>
   </section>
 
   <section id="viewVoices" class="view voices-view" role="tabpanel" aria-labelledby="tabVoices" hidden>
@@ -302,6 +379,8 @@
         <p id="pipelineProjectLabel" class="finish-stat">&mdash;</p>
         <div class="row">
           <button type="button" id="btnTaskResume" data-action="resume" title="smartnarrator resume JOB">Resume analysis</button>
+          <button type="button" id="btnTaskAudit" data-action="director-audit" title="smartnarrator director-audit JOB">Audit director</button>
+          <label class="check"><input type="checkbox" id="auditRedo" /> redo audit</label>
           <button type="button" id="btnTaskCast" data-action="cast-voices" title="smartnarrator cast-voices --job JOB">Cast voices</button>
           <label class="check"><input type="checkbox" id="castDryRun" checked /> dry run</label>
           <button type="button" id="btnTaskSynth" data-action="synth" title="smartnarrator synth JOB">Synthesize</button>
@@ -315,6 +394,13 @@
         <div class="task-head">
           <p id="taskLabel" class="finish-stat">Idle</p>
           <button type="button" id="btnTaskCancel" disabled>Cancel</button>
+        </div>
+        <div id="taskProgressWrap" class="task-progress-wrap" hidden>
+          <div class="task-progress-meta">
+            <span id="taskProgressStep"></span>
+            <span id="taskProgressEta" class="sub"></span>
+          </div>
+          <div class="bar"><span id="taskProgressBar"></span></div>
         </div>
         <p id="taskCommand" class="hint task-command"></p>
         <pre id="taskLog" class="script-preview task-log">No command has run in this session.</pre>

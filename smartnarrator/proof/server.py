@@ -283,6 +283,12 @@ class ProofHandler(BaseHTTPRequestHandler):
                     {"ok": True, **proof_service.list_voice_library(self.job_id, **self._kwargs())},
                 )
                 return
+            if path == "/api/director-audit":
+                self._json(
+                    200,
+                    {"ok": True, **proof_director.get_director_audit(self.job_id, **self._kwargs())},
+                )
+                return
             if path == "/api/voices/ref":
                 ref = (qs.get("path") or [None])[0]
                 if not ref:
@@ -441,6 +447,41 @@ class ProofHandler(BaseHTTPRequestHandler):
                 beat_id = path[len("/api/beats/") : -len("/redirect")]
                 result = proof_director.redirect_beat(
                     self.job_id, beat_id, str(body.get("note") or ""), **kw
+                )
+                self._json(200, {"ok": True, **result})
+                return
+            if path == "/api/director-audit/apply":
+                ids = body.get("beat_ids")
+                result = proof_director.apply_director_audit(
+                    self.job_id,
+                    beat_ids=[str(i) for i in ids] if isinstance(ids, list) else None,
+                    fields=body.get("fields") or list(proof_director.APPLY_FIELDS),
+                    **kw,
+                )
+                self._json(200, {"ok": True, **result})
+                return
+            if path == "/api/director-audit/revert":
+                beat_id = str(body.get("beat_id") or "").strip()
+                if not beat_id:
+                    raise proof_service.ProofError("beat_id required")
+                result = proof_director.revert_director_apply(self.job_id, beat_id, **kw)
+                self._json(200, {"ok": True, **result})
+                return
+            if path == "/api/director-audit/review":
+                ids = body.get("beat_ids")
+                if not isinstance(ids, list) or not ids:
+                    raise proof_service.ProofError("beat_ids required")
+                result = proof_director.set_director_reviewed(
+                    self.job_id, [str(i) for i in ids], bool(body.get("reviewed", True)), **kw
+                )
+                self._json(200, {"ok": True, **result})
+                return
+            if path == "/api/director-audit/dismiss":
+                beat_id = str(body.get("beat_id") or "").strip()
+                if not beat_id:
+                    raise proof_service.ProofError("beat_id required")
+                result = proof_director.set_director_audit_dismissed(
+                    self.job_id, beat_id, bool(body.get("dismissed", True)), **kw
                 )
                 self._json(200, {"ok": True, **result})
                 return

@@ -397,14 +397,25 @@ def list_characters(
 
 def get_config_summary(config_path: Path | str | None = None) -> dict[str, Any]:
     cfg = load_config(config_path)
+    roles: dict[str, Any] = {}
+    for role in ("director", "casting", "normalize", "proof"):
+        rcfg = cfg.llm_for(role)
+        if rcfg.endpoints != cfg.llm.endpoints or rcfg.model_name != cfg.llm.model_name:
+            roles[role] = {
+                "base_url": rcfg.base_url,
+                "endpoints": list(rcfg.endpoints),
+                "model_name": rcfg.model_name,
+            }
     return {
         "llm": {
             "base_url": cfg.llm.base_url,
+            "endpoints": list(cfg.llm.endpoints),
             "model_name": cfg.llm.model_name,
             "temperature": cfg.llm.temperature,
             "timeout_s": cfg.llm.timeout_s,
             "max_retries": cfg.llm.max_retries,
             "json_mode": cfg.llm.json_mode,
+            "roles": roles,
         },
         "ingest": {"max_chunk_chars": cfg.ingest.max_chunk_chars},
         "pipeline": {

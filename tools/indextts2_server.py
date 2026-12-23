@@ -62,6 +62,55 @@ STATE: dict[str, Any] = {
 LOCK = threading.Lock()
 
 
+def _mps_gb() -> tuple[float, float] | None:
+    """(allocated, driver) Metal memory in GB, or None when not running on MPS."""
+    try:
+        import torch  # type: ignore
+
+        if not torch.backends.mps.is_available():
+            return None
+        return (
+            torch.mps.current_allocated_memory() / 1e9,
+            torch.mps.driver_allocated_memory() / 1e9,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _release_memory() -> None:
+    """Hand cached tensors/graphs back after each request (MPS keeps them otherwise)."""
+    import gc
+
+    gc.collect()
+    try:
+        import torch  # type: ignore
+
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _guard_memory() -> None:
+    """
+    Exit cleanly (the supervisor restarts us) when Metal memory has grown past the limit.
+
+    A runaway server otherwise gets killed by macOS for low swap, which also evicts other
+    processes. Clients retry while the server restarts.
+    """
+    limit = float(STATE.get("max_mps_gb") or 0)
+    mem = _mps_gb()
+    if not limit or mem is None:
+        return
+    if mem[1] > limit:
+        print(
+            f"[indextts2_server] Metal memory {mem[1]:.1f} GB exceeds --max-mps-gb {limit:.0f}; "
+            "restarting to release it",
+            flush=True,
+        )
+        threading.Timer(0.5, os._exit, args=(0,)).start()
+
+
 def detect_lang(text: str, explicit: str = "") -> str:
     if explicit and explicit.upper() in {"ZH", "EN", "JA", "ES", "AR"}:
         return explicit.upper()
@@ -220,6 +269,14 @@ def _synthesize_paths(payload: dict[str, Any]) -> str:
 
         with LOCK:
             tts.infer(**kwargs)
+            _release_memory()
+            mem = _mps_gb()
+            if mem is not None:
+                print(
+                    f"[indextts2_server] metal memory: {mem[0]:.1f} GB allocated, "
+                    f"{mem[1]:.1f} GB driver",
+                    flush=True,
+                )
 
         if not os.path.exists(tmp_out) or os.path.getsize(tmp_out) < 64:
             raise RuntimeError("IndexTTS produced no audio")
@@ -286,6 +343,7 @@ class Handler(BaseHTTPRequestHandler):
                     "elapsedSec": round(time.time() - t0, 2),
                 },
             )
+            _guard_memory()
         except PermissionError as exc:
             self._json(403, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
@@ -319,7 +377,15 @@ def main() -> None:
         help="Accept file paths from clients even when not bound to localhost "
         "(only for a filesystem shared with trusted machines)",
     )
+    ap.add_argument(
+        "--max-mps-gb",
+        type=float,
+        default=float(os.environ.get("INDEXTTS_MAX_MPS_GB", "40")),
+        help="Restart the server after a request once Metal memory exceeds this many GB "
+        "(0 disables). Guards against runaway growth being killed by macOS.",
+    )
     args = ap.parse_args()
+    STATE["max_mps_gb"] = args.max_mps_gb
     STATE["allow_paths"] = args.allow_paths or _is_loopback(args.host)
     root = str(Path(args.root).resolve())
     STATE["root"] = root

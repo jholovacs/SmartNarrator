@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -25,8 +26,36 @@ class LlmClient(Protocol):
     ) -> LlmResponse: ...
 
 
+class _EndpointPool:
+    """Thread-safe least-in-flight + round-robin selector over `/chat/completions` URLs."""
+
+    def __init__(self, urls: tuple[str, ...]) -> None:
+        self.urls = urls
+        self._in_flight = [0] * len(urls)
+        self._cursor = 0
+        self._lock = threading.Lock()
+
+    def acquire(self, exclude: set[int] | None = None) -> tuple[int, str]:
+        with self._lock:
+            n = len(self.urls)
+            candidates = [i for i in range(n) if not exclude or i not in exclude]
+            if not candidates:
+                candidates = list(range(n))
+            best = min(
+                candidates,
+                key=lambda i: (self._in_flight[i], (i - self._cursor) % n),
+            )
+            self._cursor = (best + 1) % n
+            self._in_flight[best] += 1
+            return best, self.urls[best]
+
+    def release(self, index: int) -> None:
+        with self._lock:
+            self._in_flight[index] = max(0, self._in_flight[index] - 1)
+
+
 class HttpLlmClient:
-    """POST /chat/completions against an OpenAI-compatible endpoint."""
+    """POST /chat/completions against one or more OpenAI-compatible endpoints."""
 
     def __init__(
         self,
@@ -34,10 +63,12 @@ class HttpLlmClient:
         *,
         model_name: str | None = None,
         temperature: float | None = None,
+        _pool: _EndpointPool | None = None,
     ) -> None:
         self.config = config
-        base = config.base_url.rstrip("/")
-        self._url = f"{base}/chat/completions"
+        self._urls = tuple(f"{u.rstrip('/')}/chat/completions" for u in config.endpoints)
+        self._url = self._urls[0]
+        self._pool = _pool if (_pool is not None and _pool.urls == self._urls) else _EndpointPool(self._urls)
         # Per-task overrides (e.g. voice casting at 0.2) bypass LlmConfig's
         # extraction-oriented 0.1 clamp.
         self.model_name = model_name or config.model_name
@@ -48,12 +79,41 @@ class HttpLlmClient:
     def with_overrides(
         self, *, model_name: str | None = None, temperature: float | None = None
     ) -> "HttpLlmClient":
-        """Same endpoint, different model/temperature (thinking stays disabled)."""
+        """Same endpoint pool, different model/temperature (thinking stays disabled)."""
         return HttpLlmClient(
             self.config,
             model_name=model_name or self.model_name,
             temperature=self.temperature if temperature is None else temperature,
+            _pool=self._pool,
         )
+
+    def _post_once(
+        self,
+        url: str,
+        body: dict[str, Any],
+        headers: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        with httpx.Client(timeout=self.config.timeout_s) as client:
+            resp = client.post(url, json=body, headers=headers)
+            if resp.status_code >= 400:
+                detail = resp.text.strip()
+                try:
+                    err = resp.json()
+                    if isinstance(err, dict):
+                        detail = str(
+                            err.get("error", {}).get("message")
+                            if isinstance(err.get("error"), dict)
+                            else err.get("error") or err.get("message") or detail
+                        )
+                except Exception:
+                    pass
+                exc = RuntimeError(
+                    f"LLM HTTP {resp.status_code} for model {self.model_name!r} "
+                    f"at {url}: {detail}"
+                )
+                exc._status_code = resp.status_code  # type: ignore[attr-defined]
+                raise exc
+            return resp.json()
 
     def chat(
         self,
@@ -82,25 +142,24 @@ class HttpLlmClient:
         headers = (
             {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else None
         )
-        with httpx.Client(timeout=self.config.timeout_s) as client:
-            resp = client.post(self._url, json=body, headers=headers)
-            if resp.status_code >= 400:
-                detail = resp.text.strip()
-                try:
-                    err = resp.json()
-                    if isinstance(err, dict):
-                        detail = str(
-                            err.get("error", {}).get("message")
-                            if isinstance(err.get("error"), dict)
-                            else err.get("error") or err.get("message") or detail
-                        )
-                except Exception:
-                    pass
-                raise RuntimeError(
-                    f"LLM HTTP {resp.status_code} for model {self.model_name!r} "
-                    f"at {self._url}: {detail}"
-                )
-            data = resp.json()
+        tried: set[int] = set()
+        data: dict[str, Any] | None = None
+        while True:
+            idx, url = self._pool.acquire(exclude=tried)
+            tried.add(idx)
+            try:
+                data = self._post_once(url, body, headers)
+                break
+            except httpx.TransportError:
+                if len(tried) >= len(self._urls):
+                    raise
+            except RuntimeError as exc:
+                status = getattr(exc, "_status_code", 0)
+                if status not in (502, 503, 504) or len(tried) >= len(self._urls):
+                    raise
+            finally:
+                self._pool.release(idx)
+        assert data is not None
 
         try:
             message = data["choices"][0]["message"]

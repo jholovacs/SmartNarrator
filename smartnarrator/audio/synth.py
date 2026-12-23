@@ -666,8 +666,9 @@ def synth_job(
         (utc_now(), job_id),
     )
 
+    total_beats = len(beats) if max_beats is None else min(len(beats), max_beats)
     try:
-        for beat in beats:
+        for beat_idx, beat in enumerate(beats, start=1):
             if max_beats is not None and processed >= max_beats:
                 break
 
@@ -718,7 +719,7 @@ def synth_job(
                 skipped_other += 1
                 continue
 
-            label = f"beat {beat['id'][:8]}…"
+            label = f"beat {beat_idx}/{total_beats} ({beat['id'][:8]}…)"
             _progress(f"[smartnarrator] synth — {label}")
             result = synthesize_beat(
                 conn,

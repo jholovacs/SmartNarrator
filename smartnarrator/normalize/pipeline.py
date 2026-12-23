@@ -155,7 +155,7 @@ def normalize_job(
     # Rules-only path works without a client; LLM only if candidates exist.
     llm: LlmClient | None = client
     if llm is None and cfg.normalize.heteronyms:
-        llm = HttpLlmClient(cfg.llm)
+        llm = HttpLlmClient(cfg.llm_for("normalize"))
 
     sql = """
         SELECT b.* FROM audio_beats b

@@ -112,3 +112,68 @@ def test_plan_config_tts_endpoints() -> None:
 def test_set_value_adds_missing_voicedesign_section() -> None:
     text = helper.set_value("tts:\n  engine: indextts2\n", "voicedesign", "endpoint", "http://m:9881")
     assert yaml.safe_load(text)["voicedesign"]["endpoint"] == "http://m:9881"
+
+
+def test_plan_config_role_llm_endpoints_and_pools() -> None:
+    plan = helper.plan_config(
+        "",
+        _args(
+            llm_base_url="http://a:11434/v1/, http://b:11434/v1/",
+            director_base_url="http://dir-box:11434/v1/",
+            director_api_key="sk-dir",
+            casting_base_url="http://cast-box:11434/v1/",
+            casting_api_key="sk-cast",
+        ),
+    )
+    assert plan[("llm", "base_url")] == "http://a:11434/v1,http://b:11434/v1"
+    assert plan[("director", "base_url")] == "http://dir-box:11434/v1"
+    assert plan[("director", "api_key")] == "sk-dir"
+    assert plan[("casting", "base_url")] == "http://cast-box:11434/v1"
+    assert plan[("casting", "api_key")] == "sk-cast"
+    reset = helper.plan_config("", _args(director_base_url="default", casting_base_url="inherit"))
+    assert reset[("director", "base_url")] is None
+    assert reset[("casting", "base_url")] is None
+
+
+def test_check_probes_distinct_role_servers_for_their_own_models(
+    sandbox: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (sandbox / "config.yaml").write_text(
+        "llm:\n"
+        '  base_url: "http://srv-main:11434/v1"\n'
+        '  model_name: "qwen3:14b"\n'
+        "director:\n"
+        '  base_url: "http://srv-dir:11434/v1"\n'
+        '  model_name: "ablit:32b"\n'
+        "casting:\n"
+        '  base_url: "http://srv-cast:11434/v1"\n'
+        '  model_name: "caster:70b"\n'
+        "tts:\n"
+        "  engine: stub\n",
+        encoding="utf-8",
+    )
+    catalog = {
+        "http://srv-main:11434/v1": ["qwen3:14b"],
+        "http://srv-dir:11434/v1": ["ablit:32b"],
+        "http://srv-cast:11434/v1": ["caster:70b"],
+    }
+    probed: list[str] = []
+
+    def fake_probe(url: str, key: str | None) -> tuple[bool, str, list[str]]:
+        probed.append(url)
+        models = catalog.get(url, [])
+        return bool(models), f"{len(models)} model(s) at {url}/models", models
+
+    monkeypatch.setattr(helper, "_probe_llm", fake_probe)
+    monkeypatch.setattr(helper, "_find_ffmpeg", lambda: "ffmpeg")
+    monkeypatch.setattr(helper, "_version", lambda cmd: "Python 3.11.9" if "--version" in cmd else "ok")
+    rc = helper.cmd_check(_args())
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert probed == [
+        "http://srv-main:11434/v1",
+        "http://srv-dir:11434/v1",
+        "http://srv-cast:11434/v1",
+    ]
+    assert "[warn]" not in out
+    assert "[FAIL]" not in out

@@ -16,7 +16,11 @@ LLM_BASE_URL ?=
 LLM_API_KEY ?=
 LLM_MODEL ?=
 DIRECTOR_MODEL ?=
+DIRECTOR_BASE_URL ?=
+DIRECTOR_API_KEY ?=
 CASTING_MODEL ?=
+CASTING_BASE_URL ?=
+CASTING_API_KEY ?=
 
 # Where speech synthesis (IndexTTS) and VoiceDesign run. Blank = keep config.yaml.
 # Point them at another machine (e.g. a Mac Studio) to keep this GPU free:
@@ -45,7 +49,10 @@ SN := $(PY) -m smartnarrator.cli
 HELPER := uv run --no-project --quiet python tools/make_helper.py
 LLM_ARGS := "--llm-base-url=$(LLM_BASE_URL)" "--llm-api-key=$(LLM_API_KEY)" \
 	"--llm-model=$(LLM_MODEL)" "--director-model=$(DIRECTOR_MODEL)" \
-	"--casting-model=$(CASTING_MODEL)" "--tts-endpoint=$(TTS_ENDPOINT)" 	"--tts-transfer=$(TTS_TRANSFER)" "--voicedesign-endpoint=$(VOICEDESIGN_ENDPOINT)"
+	"--director-base-url=$(DIRECTOR_BASE_URL)" "--director-api-key=$(DIRECTOR_API_KEY)" \
+	"--casting-model=$(CASTING_MODEL)" "--casting-base-url=$(CASTING_BASE_URL)" \
+	"--casting-api-key=$(CASTING_API_KEY)" "--tts-endpoint=$(TTS_ENDPOINT)" \
+	"--tts-transfer=$(TTS_TRANSFER)" "--voicedesign-endpoint=$(VOICEDESIGN_ENDPOINT)"
 SYNC_ARGS := $(if $(call truthy,$(WITH_SPACY)),--extra nlp,)
 FORCE_ARGS := $(if $(call truthy,$(FORCE_CONFIG)),--force,)
 OPEN_ARGS := $(if $(call truthy,$(OPEN)),,--no-open)
@@ -65,7 +72,7 @@ help:
 	$(info make test            run the pytest suite)
 	$(info make run             Proof Studio at http://$(HOST):$(PORT)/)
 	$(info )
-	$(info LLM vars:  LLM_BASE_URL LLM_API_KEY LLM_MODEL DIRECTOR_MODEL CASTING_MODEL)
+	$(info LLM vars:  LLM_BASE_URL LLM_API_KEY LLM_MODEL DIRECTOR_MODEL DIRECTOR_BASE_URL CASTING_MODEL CASTING_BASE_URL)
 	$(info TTS vars:  TTS_ENDPOINT TTS_TRANSFER=auto|path|upload VOICEDESIGN_ENDPOINT=url|local)
 	$(info Options:   FORCE_CONFIG=1 WITH_SPACY=0 PORT=8765 HOST=127.0.0.1 OPEN=0 JOB=id)
 	$(info Example:   make setup FORCE_CONFIG=1 LLM_MODEL=qwen3:14b)

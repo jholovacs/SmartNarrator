@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,6 +24,83 @@ class IndexTTS2Error(RuntimeError):
 
 
 InferFn = Callable[..., Any]
+
+_SENTENCE_END = re.compile(r"(?<=[.!?\u2026])[\"'\u201d\u2019)\]]*\s+")
+_CLAUSE_END = re.compile(r"(?<=[,;:\u2014])\s+")
+
+
+def split_for_tts(text: str, max_chars: int) -> list[str]:
+    """
+    Split text into pieces of at most ``max_chars`` on sentence boundaries.
+
+    A sentence longer than the limit is split at clause punctuation, then at spaces. Returns
+    ``[text]`` unchanged when it is short enough or chunking is disabled (``max_chars <= 0``).
+    """
+    text = (text or "").strip()
+    if max_chars <= 0 or len(text) <= max_chars:
+        return [text] if text else []
+
+    def pieces(chunk: str) -> list[str]:
+        if len(chunk) <= max_chars:
+            return [chunk]
+        for splitter in (_CLAUSE_END, re.compile(r"\s+")):
+            parts = [p for p in splitter.split(chunk) if p]
+            if len(parts) > 1:
+                out: list[str] = []
+                cur = ""
+                for p in parts:
+                    sep = " " if cur else ""
+                    if cur and len(cur) + len(sep) + len(p) > max_chars:
+                        out.append(cur)
+                        cur = p
+                    else:
+                        cur = f"{cur}{sep}{p}"
+                if cur:
+                    out.append(cur)
+                if all(len(o) <= max_chars for o in out) or splitter.pattern == r"\s+":
+                    return out
+        return [chunk]
+
+    out: list[str] = []
+    cur = ""
+    for sentence in (s for s in _SENTENCE_END.split(text) if s.strip()):
+        for piece in pieces(sentence.strip()):
+            if cur and len(cur) + 1 + len(piece) > max_chars:
+                out.append(cur)
+                cur = piece
+            else:
+                cur = f"{cur} {piece}" if cur else piece
+    if cur:
+        out.append(cur)
+    return out
+
+
+def join_wavs(parts: list[Path], dest: Path, *, gap_ms: int = 140) -> None:
+    """Concatenate WAV files (same format) into ``dest`` with ``gap_ms`` of silence between."""
+    import wave
+
+    params = None
+    frames: list[bytes] = []
+    for part in parts:
+        with wave.open(str(part), "rb") as wf:
+            if params is None:
+                params = wf.getparams()
+            elif (wf.getframerate(), wf.getsampwidth(), wf.getnchannels()) != (
+                params.framerate,
+                params.sampwidth,
+                params.nchannels,
+            ):
+                raise IndexTTS2Error("TTS chunks came back in different audio formats")
+            frames.append(wf.readframes(wf.getnframes()))
+    if params is None:
+        raise IndexTTS2Error("no audio chunks to join")
+    gap = b"\x00" * (int(params.framerate * gap_ms / 1000) * params.sampwidth * params.nchannels)
+    with wave.open(str(dest), "wb") as out:
+        out.setparams(params)
+        for i, chunk in enumerate(frames):
+            if i:
+                out.writeframes(gap)
+            out.writeframes(chunk)
 
 
 class IndexTTS2Synthesizer:
@@ -52,8 +131,16 @@ class IndexTTS2Synthesizer:
         infer_fn: InferFn | None = None,
         resample_output: bool = True,
         transfer: str = "auto",
+        restart_wait_s: float = 240.0,
+        retry_interval_s: float = 10.0,
+        max_chunk_chars: int = 200,
+        chunk_gap_ms: int = 140,
     ) -> None:
+        self.max_chunk_chars = max_chunk_chars
+        self.chunk_gap_ms = chunk_gap_ms
         self.endpoint = (endpoint or "").rstrip("/") or None
+        self.restart_wait_s = restart_wait_s
+        self.retry_interval_s = retry_interval_s
         self.model_dir = Path(model_dir) if model_dir else None
         self.cfg_path = Path(cfg_path) if cfg_path else None
         self.sample_rate = sample_rate
@@ -116,10 +203,21 @@ class IndexTTS2Synthesizer:
             **emo,
         }
 
-        if self.endpoint:
-            self._synthesize_http(payload)
+        run = self._synthesize_http if self.endpoint else self._synthesize_local
+        pieces = split_for_tts(request.text, self.max_chunk_chars)
+        if len(pieces) <= 1:
+            run(payload)
         else:
-            self._synthesize_local(payload)
+            parts: list[Path] = []
+            try:
+                for i, piece in enumerate(pieces):
+                    part = tmp.with_name(f"{tmp.stem}.part{i}.wav")
+                    parts.append(part)
+                    run({**payload, "text": piece, "output_path": str(part.resolve())})
+                join_wavs(parts, tmp, gap_ms=self.chunk_gap_ms)
+            finally:
+                for part in parts:
+                    part.unlink(missing_ok=True)
 
         if not tmp.is_file() or tmp.stat().st_size < 64:
             raise IndexTTS2Error("IndexTTS produced no audio")
@@ -163,11 +261,43 @@ class IndexTTS2Synthesizer:
         url = f"{self.endpoint}/tts"
         upload = use_upload(self.endpoint, self.transfer)
         body = self._upload_payload(payload) if upload else payload
-        try:
-            with httpx.Client(timeout=self.timeout_s) as client:
-                resp = client.post(url, json=body)
-        except httpx.HTTPError as exc:
-            raise IndexTTS2Error(f"IndexTTS HTTP error: {exc}") from exc
+        # A remote server can crash and be restarted by its supervisor (or still be loading
+        # the model); wait for it to come back rather than failing a long synth run.
+        deadline = time.monotonic() + self.restart_wait_s
+        attempt = 0
+        dropped = 0
+        while True:
+            attempt += 1
+            try:
+                with httpx.Client(timeout=self.timeout_s) as client:
+                    resp = client.post(url, json=body)
+            except httpx.TransportError as exc:
+                problem = f"IndexTTS HTTP error: {exc}"
+                if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)):
+                    # The server hung up on *this* request. Once is plausible (a restart);
+                    # repeatedly means this text is what crashes it, so stop re-sending it.
+                    dropped += 1
+                    if dropped >= 3:
+                        raise IndexTTS2Error(
+                            f"{problem} (the server dropped the connection {dropped} times on the "
+                            f"same {len(str(body.get('text', '')))}-character request; it is "
+                            "probably crashing on it — check the server's memory/log)"
+                        ) from exc
+            except httpx.HTTPError as exc:
+                raise IndexTTS2Error(f"IndexTTS HTTP error: {exc}") from exc
+            else:
+                if resp.status_code not in (502, 503, 504):
+                    break
+                problem = f"IndexTTS HTTP {resp.status_code}: {resp.text[:200]}"
+            if time.monotonic() >= deadline:
+                raise IndexTTS2Error(problem)
+            print(
+                f"[smartnarrator] {problem} — waiting for the TTS server to come back "
+                f"(attempt {attempt})…",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(self.retry_interval_s)
         if resp.status_code != 200:
             raise IndexTTS2Error(
                 f"IndexTTS HTTP {resp.status_code}: {resp.text[:800]}"

@@ -456,8 +456,13 @@ def master_job(
     chapter_mp3s: list[str] = []
     removed_wavs: list[str] = []
 
+    total_chapters = len(chapters)
     try:
-        for ch in chapters:
+        for ch_idx, ch in enumerate(chapters, start=1):
+            _progress(
+                f"[smartnarrator] master — chapter {ch_idx}/{total_chapters} "
+                f"(ch {ch['chapter_index']})"
+            )
             result = master_chapter(
                 conn,
                 logger,

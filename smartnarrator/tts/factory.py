@@ -41,6 +41,8 @@ def get_synthesizer(config: TtsConfig) -> Synthesizer:
             version=config.version,
             timeout_s=config.timeout_s,
             transfer=config.transfer,
+            max_chunk_chars=config.max_chunk_chars,
+            chunk_gap_ms=config.chunk_gap_ms,
         )
     raise ValueError(
         f"unknown tts.engine {config.engine!r}; supported: stub, indextts2"

@@ -12,7 +12,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from smartnarrator.audio.synth import rewind_beats_for_resynth, synthesize_beat
+from smartnarrator.audio.synth import (
+    purge_nonspeech_beats,
+    rewind_beats_for_resynth,
+    synthesize_beat,
+)
 from smartnarrator.config import AppConfig, load_config
 from smartnarrator.db.connection import connect, migrate_db
 from smartnarrator.db import repos
@@ -20,7 +24,7 @@ from smartnarrator.ids import new_id
 from smartnarrator.log import EventLogger, utc_now
 from smartnarrator.pipeline.machine import BeatStatus
 from smartnarrator.proof.tasks import RUNS_FILE, read_runs
-from smartnarrator.textutil import is_speakable_text
+from smartnarrator.textutil import is_speakable_text, trim_edges, trim_span
 from smartnarrator.tts.emotion import (
     CANONICAL_MOOD_BUCKETS,
     discover_slot_reference_bank,
@@ -817,9 +821,18 @@ def list_voice_library(job_id: str, **kwargs: Any) -> dict[str, Any]:
 
 
 def engine_placement(cfg: AppConfig) -> dict[str, Any]:
-    """Where speech synthesis and VoiceDesign run, for the Voices tab."""
+    """Where speech synthesis, VoiceDesign and LLM roles run, for the Voices tab."""
     from smartnarrator.tts.paths import DEFAULT_ENDPOINT
     from smartnarrator.tts.transfer import is_local_endpoint, use_upload
+
+    def _llm_info(role: str) -> dict[str, Any]:
+        rcfg = cfg.llm_for(role)
+        eps = list(rcfg.endpoints)
+        return {
+            "model": rcfg.model_name,
+            "endpoints": eps,
+            "remote": any(not is_local_endpoint(u) for u in eps),
+        }
 
     tts_endpoint = None
     if (cfg.tts.engine or "stub").casefold() != "stub":
@@ -835,6 +848,10 @@ def engine_placement(cfg: AppConfig) -> dict[str, Any]:
         "voicedesign": {
             "endpoint": vd,
             "remote": bool(vd) and not is_local_endpoint(vd),
+        },
+        "llm": {
+            role: _llm_info(role)
+            for role in ("default", "director", "casting", "normalize", "proof")
         },
     }
 
@@ -1810,6 +1827,38 @@ def _invalidate_structure_edit(
     )
 
 
+def trim_beats(job_id: str, *, dry_run: bool = False, **kwargs: Any) -> dict[str, Any]:
+    """Trim whitespace and quotation marks from the edges of every beat in a project."""
+    from smartnarrator.pipeline.trim import trim_job_beats
+
+    _cfg, root, conn, logger = _open_job(job_id, **kwargs)
+    try:
+        source = (root / job_id / "source.txt").read_text(encoding="utf-8")
+        return trim_job_beats(conn, logger, job_id, source, dry_run=dry_run)
+    finally:
+        conn.close()
+
+
+def split_long_beats(
+    job_id: str,
+    *,
+    max_words: int | None = None,
+    dry_run: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Split every beat longer than about ``max_words`` words into sentence-grouped beats."""
+    from smartnarrator.pipeline.split_long import split_long_job_beats
+    from smartnarrator.textutil import MAX_BEAT_WORDS
+
+    _cfg, _root, conn, logger = _open_job(job_id, **kwargs)
+    try:
+        return split_long_job_beats(
+            conn, logger, job_id, max_words=max_words or MAX_BEAT_WORDS, dry_run=dry_run
+        )
+    finally:
+        conn.close()
+
+
 def split_beat(
     job_id: str,
     beat_id: str,
@@ -1853,9 +1902,15 @@ def split_beat(
             if not left_raw or not right_raw:
                 raise ProofError("split would create an empty beat")
 
+        # Neither half may begin or end on whitespace or a quotation mark.
+        left_start, left_end = trim_span(source, int(beat["start_offset"]), mid)
+        right_start, right_end = trim_span(source, mid, int(beat["end_offset"]))
+        left_raw = source[left_start:left_end]
+        right_raw = source[right_start:right_end]
+
         tts_at = int(at)
-        left_tts = tts[:tts_at]
-        right_tts = tts[tts_at:]
+        left_tts = trim_edges(tts[:tts_at]) or tts[:tts_at]
+        right_tts = trim_edges(tts[tts_at:]) or tts[tts_at:]
 
         right_type = right_beat_type or beat["beat_type"]
         if right_type not in _BEAT_TYPES:
@@ -1872,6 +1927,7 @@ def split_beat(
         conn.execute(
             """
             UPDATE audio_beats SET
+              start_offset = ?,
               end_offset = ?,
               raw_text = ?,
               tts_ready_text = ?,
@@ -1879,7 +1935,7 @@ def split_beat(
               is_user_locked = 1
             WHERE id = ?
             """,
-            (mid, left_raw, left_tts, beat_id),
+            (left_start, left_end, left_raw, left_tts, beat_id),
         )
         conn.execute(
             """
@@ -1904,8 +1960,8 @@ def split_beat(
                 right_type,
                 right_speaker_id,
                 right_label,
-                mid,
-                int(beat["end_offset"]),
+                right_start,
+                right_end,
                 right_raw,
                 right_tts,
                 beat["tenor_mood_tone"] or "",
@@ -1915,6 +1971,12 @@ def split_beat(
         )
         _renumber_chunk_beats(conn, beat["chunk_id"])
         _invalidate_structure_edit(conn, logger, job_id, [beat_id, right_id])
+        # A half with nothing speakable left (only quotes/punctuation/whitespace) is deleted.
+        halves = [
+            conn.execute("SELECT * FROM audio_beats WHERE id = ?", (i,)).fetchone()
+            for i in (beat_id, right_id)
+        ]
+        removed = purge_nonspeech_beats(conn, logger, halves)
         logger.emit(
             entity_type="beat",
             entity_id=beat_id,
@@ -1934,8 +1996,9 @@ def split_beat(
             "SELECT * FROM audio_beats WHERE id = ?", (right_id,)
         ).fetchone()
         return {
-            "left": _beat_dict(conn, job_id, left, source=source),
-            "right": _beat_dict(conn, job_id, right, source=source),
+            "left": _beat_dict(conn, job_id, left, source=source) if left else None,
+            "right": _beat_dict(conn, job_id, right, source=source) if right else None,
+            "removed_ids": removed,
         }
     finally:
         conn.close()
@@ -2005,14 +2068,14 @@ def merge_beats(
 
         source = (root / job_id / "source.txt").read_text(encoding="utf-8")
         gap = source[int(left["end_offset"]) : int(right["start_offset"])]
-        if gap.strip():
+        # Whitespace and quotation marks between beats are not content.
+        if is_speakable_text(gap):
             raise ProofError(
                 "beats are not contiguous in the manuscript "
                 f"(gap {left['end_offset']}:{right['start_offset']})"
             )
 
-        start = int(left["start_offset"])
-        end = int(right["end_offset"])
+        start, end = trim_span(source, int(left["start_offset"]), int(right["end_offset"]))
         merged_raw = source[start:end]
         left_tts = (
             left["tts_ready_text"]
@@ -2024,13 +2087,16 @@ def merge_beats(
             if right["tts_ready_text"] is not None
             else (right["raw_text"] or "")
         )
-        merged_tts = left_tts + gap + right_tts
+        whitespace_gap = "".join(ch for ch in gap if ch.isspace())
+        joiner = whitespace_gap or (" " if gap else "")
+        merged_tts = trim_edges(left_tts + joiner + right_tts) or (left_tts + joiner + right_tts)
         pause = max(int(left["pause_after_ms"] or 0), int(right["pause_after_ms"] or 0))
 
         keep_id, drop_id = left["id"], right["id"]
         conn.execute(
             """
             UPDATE audio_beats SET
+              start_offset = ?,
               end_offset = ?,
               raw_text = ?,
               tts_ready_text = ?,
@@ -2039,7 +2105,7 @@ def merge_beats(
               is_user_locked = 1
             WHERE id = ?
             """,
-            (end, merged_raw, merged_tts, pause, keep_id),
+            (start, end, merged_raw, merged_tts, pause, keep_id),
         )
         conn.execute("DELETE FROM audio_beats WHERE id = ?", (drop_id,))
         _renumber_chunk_beats(conn, left["chunk_id"])

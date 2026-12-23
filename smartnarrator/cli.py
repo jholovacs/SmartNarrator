@@ -247,6 +247,48 @@ def _cmd_qwen_tts_setup(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def _cmd_director_audit(args: argparse.Namespace) -> int:
+    from smartnarrator.proof.director import audit_job_director
+
+    summary = audit_job_director(
+        args.job_id,
+        workers=args.workers,
+        redo=args.redo,
+        limit=args.limit,
+        config_path=args.config,
+        work_dir=args.work_dir,
+    )
+    print(json.dumps(summary, indent=2), flush=True)
+    return 0
+
+
+def _cmd_trim_beats(args: argparse.Namespace) -> int:
+    from smartnarrator.proof.service import trim_beats
+
+    summary = trim_beats(
+        args.job_id,
+        dry_run=args.dry_run,
+        config_path=args.config,
+        work_dir=args.work_dir,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+    return 0
+
+
+def _cmd_split_long_beats(args: argparse.Namespace) -> int:
+    from smartnarrator.proof.service import split_long_beats
+
+    summary = split_long_beats(
+        args.job_id,
+        max_words=args.max_words,
+        dry_run=args.dry_run,
+        config_path=args.config,
+        work_dir=args.work_dir,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+    return 0
+
+
 def _cmd_voicedesign_serve(args: argparse.Namespace) -> int:
     import os
     import shutil
@@ -784,6 +826,38 @@ def build_parser() -> argparse.ArgumentParser:
     vserve_p.add_argument("--port", type=int, default=9881)
     vserve_p.add_argument("--device", default="auto", help="auto | cuda:0 | mps | cpu")
     vserve_p.set_defaults(func=_cmd_voicedesign_serve)
+
+    audit_p = sub.add_parser(
+        "director-audit",
+        help="Re-run the AI Director across every dialogue beat and record disagreements",
+    )
+    audit_p.add_argument("job_id", help="Project job_id")
+    audit_p.add_argument("--workers", type=int, default=2, help="Concurrent LLM requests")
+    audit_p.add_argument("--redo", action="store_true", help="Ignore existing audit entries")
+    audit_p.add_argument("--limit", type=int, default=0, help="Stop after N dialogue beats")
+    audit_p.add_argument("--work-dir", type=Path, default=None)
+    audit_p.set_defaults(func=_cmd_director_audit)
+
+    trim_p = sub.add_parser(
+        "trim-beats",
+        help="Trim whitespace and quotation marks from the start/end of every beat "
+        "(beats that change are queued for re-synthesis)",
+    )
+    trim_p.add_argument("job_id", help="Project job_id")
+    trim_p.add_argument("--dry-run", action="store_true", help="Report what would change only")
+    trim_p.add_argument("--work-dir", type=Path, default=None)
+    trim_p.set_defaults(func=_cmd_trim_beats)
+
+    long_p = sub.add_parser(
+        "split-long-beats",
+        help="Split beats longer than about --max-words words into consecutive beats of whole "
+        "sentences (long beats can exhaust the speech model's memory)",
+    )
+    long_p.add_argument("job_id", help="Project job_id")
+    long_p.add_argument("--max-words", type=int, default=None, help="Target words per beat (20)")
+    long_p.add_argument("--dry-run", action="store_true", help="Report what would change only")
+    long_p.add_argument("--work-dir", type=Path, default=None)
+    long_p.set_defaults(func=_cmd_split_long_beats)
 
     return parser
 

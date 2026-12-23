@@ -26,6 +26,7 @@ DEFAULT_CASTING_MODEL = "qwen3:14b"
 MIN_PYTHON = (3, 11)
 TRANSFER_MODES = ("auto", "path", "upload")
 LOCAL_WORDS = {"local", "none", "null", "off"}
+INHERIT_WORDS = {"default", "inherit", "none", "null"}
 
 
 # ------------------------------------------------------------------ yaml (line-based)
@@ -101,13 +102,56 @@ def _clean(value: str | None) -> str | None:
     return value or None
 
 
+def _clean_urls(value: str | None) -> str | None:
+    parts = [u.strip().rstrip("/") for u in (value or "").split(",") if u.strip()]
+    return ",".join(parts) or None
+
+
+def get_list(text: str, section: str, key: str) -> list[str]:
+    """Read a two-space-indented YAML sequence (`  key:\n    - item`)."""
+    lines = text.splitlines()
+    bounds = _section_bounds([ln + "\n" for ln in lines], section)
+    if not bounds:
+        return []
+    head_re = re.compile(rf"^  {re.escape(key)}:[ \t]*(#.*)?$")
+    item_re = re.compile(r"^    -[ \t]+(\"[^\"]*\"|'[^']*'|[^#\r\n]+?)([ \t]*#.*)?$")
+    items: list[str] = []
+    in_list = False
+    for line in lines[bounds[0] + 1 : bounds[1]]:
+        if not in_list:
+            if head_re.match(line):
+                in_list = True
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = item_re.match(line)
+        if not m:
+            break
+        raw = m.group(1).strip()
+        if raw[:1] in "\"'" and raw[-1:] == raw[:1]:
+            raw = raw[1:-1]
+        if raw:
+            items.append(raw)
+    return items
+
+
+def _split_endpoints(base_url: str | None, base_urls: list[str] | None = None) -> list[str]:
+    src = base_urls if base_urls else (str(base_url or "").split(","))
+    out: list[str] = []
+    for item in src:
+        u = item.strip().rstrip("/")
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
 def plan_config(text: str, args: argparse.Namespace) -> dict[tuple[str, str], str | None]:
     """Values to write; blank variables keep what the file already has."""
     llm_model = _clean(args.llm_model)
     plan: dict[tuple[str, str], str | None] = {}
-    base_url = _clean(args.llm_base_url)
+    base_url = _clean_urls(args.llm_base_url)
     if base_url:
-        plan[("llm", "base_url")] = base_url.rstrip("/")
+        plan[("llm", "base_url")] = base_url
     if args.llm_api_key is not None and args.llm_api_key.strip():
         plan[("llm", "api_key")] = args.llm_api_key.strip()
     if llm_model:
@@ -116,11 +160,31 @@ def plan_config(text: str, args: argparse.Namespace) -> dict[tuple[str, str], st
     if director:
         # null = follow llm.model_name, which is the documented default.
         plan[("pipeline", "director_model")] = None if director == llm_model else director
+    dir_url = _clean(getattr(args, "director_base_url", ""))
+    if dir_url:
+        plan[("director", "base_url")] = (
+            None if dir_url.casefold() in INHERIT_WORDS else _clean_urls(dir_url)
+        )
+    dir_key = getattr(args, "director_api_key", None)
+    if dir_key is not None and dir_key.strip():
+        plan[("director", "api_key")] = (
+            None if dir_key.strip().casefold() in INHERIT_WORDS else dir_key.strip()
+        )
     casting = _clean(args.casting_model) or llm_model
     if casting:
         plan[("casting", "model_name")] = casting
     elif get_value(text, "casting", "model_name") is None:
         plan[("casting", "model_name")] = DEFAULT_CASTING_MODEL
+    cast_url = _clean(getattr(args, "casting_base_url", ""))
+    if cast_url:
+        plan[("casting", "base_url")] = (
+            None if cast_url.casefold() in INHERIT_WORDS else _clean_urls(cast_url)
+        )
+    cast_key = getattr(args, "casting_api_key", None)
+    if cast_key is not None and cast_key.strip():
+        plan[("casting", "api_key")] = (
+            None if cast_key.strip().casefold() in INHERIT_WORDS else cast_key.strip()
+        )
     tts = _clean(getattr(args, "tts_endpoint", ""))
     if tts:
         plan[("tts", "endpoint")] = tts.rstrip("/")
@@ -173,12 +237,20 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def _print_summary(text: str) -> None:
+    llm_url = get_value(text, "llm", "base_url")
+    llm_urls = get_list(text, "llm", "base_urls")
     llm_model = get_value(text, "llm", "model_name")
-    director = get_value(text, "pipeline", "director_model")
-    print(f"  llm.base_url             = {get_value(text, 'llm', 'base_url')}")
+    director = get_value(text, "director", "model_name") or get_value(text, "pipeline", "director_model")
+    dir_url = get_value(text, "director", "base_url")
+    dir_urls = get_list(text, "director", "base_urls")
+    cast_url = get_value(text, "casting", "base_url")
+    cast_urls = get_list(text, "casting", "base_urls")
+    print(f"  llm.base_url             = {', '.join(llm_urls) if llm_urls else llm_url}")
     print(f"  llm.api_key              = {'(set)' if get_value(text, 'llm', 'api_key') else '(none)'}")
     print(f"  llm.model_name           = {llm_model}")
+    print(f"  director.base_url        = {', '.join(dir_urls) if dir_urls else (dir_url or '(llm.base_url)')}")
     print(f"  pipeline.director_model  = {director or f'(llm.model_name: {llm_model})'}")
+    print(f"  casting.base_url         = {', '.join(cast_urls) if cast_urls else (cast_url or '(llm.base_url)')}")
     print(f"  casting.model_name       = {get_value(text, 'casting', 'model_name')}")
     print(f"  tts.endpoint             = {get_value(text, 'tts', 'endpoint')}")
     print(f"  tts.transfer             = {get_value(text, 'tts', 'transfer') or 'auto'}")
@@ -277,20 +349,88 @@ def cmd_check(args: argparse.Namespace) -> int:
         report(False, "ffmpeg", "not found on PATH (or set SMARTNARRATOR_FFMPEG=/path/to/ffmpeg)")
 
     text = CONFIG.read_text(encoding="utf-8") if CONFIG.is_file() else ""
-    base_url = _clean(args.llm_base_url) or get_value(text, "llm", "base_url") or DEFAULT_BASE_URL
+    base_raw = _clean(args.llm_base_url)
+    base_eps = _split_endpoints(
+        base_raw or get_value(text, "llm", "base_url") or DEFAULT_BASE_URL,
+        None if base_raw else get_list(text, "llm", "base_urls"),
+    )
     api_key = _clean(args.llm_api_key) or get_value(text, "llm", "api_key")
-    ok, detail, models = _probe_llm(base_url, api_key)
-    report(ok, "llm", detail)
-    if ok:
-        wanted = {
-            "llm.model_name": _clean(args.llm_model) or get_value(text, "llm", "model_name"),
-            "director_model": _clean(args.director_model) or get_value(text, "pipeline", "director_model"),
-            "casting.model": _clean(args.casting_model) or get_value(text, "casting", "model_name"),
-        }
-        for label, model in wanted.items():
-            if model:
-                hit = model in models or f"{model}:latest" in models
-                report(hit or None, label, model if hit else f"{model} is not listed by the server")
+    llm_model = _clean(args.llm_model) or get_value(text, "llm", "model_name")
+
+    probe_cache: dict[tuple[str, str], tuple[bool, str, list[str]]] = {}
+
+    def probe_cached(url: str, key: str | None) -> tuple[bool, str, list[str]]:
+        ck = (url, key or "")
+        if ck not in probe_cache:
+            probe_cache[ck] = _probe_llm(url, key)
+        return probe_cache[ck]
+
+    def resolve_role_eps(arg_val: str | None, section: str, url_key: str = "base_url", list_key: str = "base_urls") -> list[str]:
+        cleaned = _clean(arg_val)
+        if cleaned:
+            return base_eps if cleaned.casefold() in INHERIT_WORDS else _split_endpoints(cleaned)
+        lst = get_list(text, section, list_key)
+        val = get_value(text, section, url_key)
+        return _split_endpoints(val, lst) if (lst or val) else base_eps
+
+    def resolve_role_key(arg_val: str | None, section: str, key_name: str = "api_key") -> str | None:
+        cleaned = _clean(arg_val)
+        if cleaned:
+            return api_key if cleaned.casefold() in INHERIT_WORDS else cleaned
+        val = get_value(text, section, key_name)
+        return val if val is not None else api_key
+
+    # Primary LLM server(s) are required.
+    for i, ep in enumerate(base_eps):
+        ok, detail, _models = probe_cached(ep, api_key)
+        report(ok, "llm" if i == 0 else f"llm[{i}]", detail)
+
+    dir_eps = resolve_role_eps(getattr(args, "director_base_url", ""), "director")
+    dir_key = resolve_role_key(getattr(args, "director_api_key", None), "director")
+    dir_model = (
+        _clean(args.director_model)
+        or get_value(text, "director", "model_name")
+        or get_value(text, "pipeline", "director_model")
+    )
+    cast_eps = resolve_role_eps(getattr(args, "casting_base_url", ""), "casting")
+    cast_key = resolve_role_key(getattr(args, "casting_api_key", None), "casting")
+    cast_model = _clean(args.casting_model) or get_value(text, "casting", "model_name")
+    norm_eps = resolve_role_eps(None, "normalize", "llm_base_url", "llm_base_urls")
+    norm_key = resolve_role_key(None, "normalize", "llm_api_key")
+    norm_model = get_value(text, "normalize", "llm_model_name")
+    proof_eps = resolve_role_eps(None, "proof")
+    proof_key = resolve_role_key(None, "proof")
+    proof_model = get_value(text, "proof", "model_name")
+
+    role_checks = [
+        ("llm.model_name", "llm", base_eps, api_key, llm_model, False),
+        ("director_model", "director llm", dir_eps, dir_key, dir_model or (llm_model if dir_eps != base_eps else None), dir_eps != base_eps),
+        ("casting.model", "casting llm", cast_eps, cast_key, cast_model, cast_eps != base_eps),
+        ("normalize.model", "normalize llm", norm_eps, norm_key, norm_model or (llm_model if norm_eps != base_eps else None), norm_eps != base_eps),
+        ("proof.model", "proof llm", proof_eps, proof_key, proof_model or (llm_model if proof_eps != base_eps else None), proof_eps != base_eps),
+    ]
+    for model_label, srv_label, eps, rkey, model, probe_srv in role_checks:
+        if probe_srv:
+            for i, ep in enumerate(eps):
+                ok, detail, _ = probe_cached(ep, rkey)
+                report(ok, srv_label if i == 0 else f"{srv_label}[{i}]", detail)
+        if not model:
+            continue
+        missing: list[str] = []
+        any_ok = False
+        for ep in eps:
+            ok, _detail, models = probe_cached(ep, rkey)
+            if ok:
+                any_ok = True
+                if model not in models and f"{model}:latest" not in models:
+                    missing.append(ep)
+        if any_ok:
+            hit = not missing
+            report(
+                hit or None,
+                model_label,
+                model if hit else f"{model} is not listed by {', '.join(missing)}",
+            )
 
     tts_ep = _clean(getattr(args, "tts_endpoint", "")) or get_value(text, "tts", "endpoint")
     if tts_ep and (get_value(text, "tts", "engine") or "stub") != "stub":
@@ -321,7 +461,11 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--llm-api-key", default=None)
         p.add_argument("--llm-model", default="")
         p.add_argument("--director-model", default="")
+        p.add_argument("--director-base-url", default="")
+        p.add_argument("--director-api-key", default=None)
         p.add_argument("--casting-model", default="")
+        p.add_argument("--casting-base-url", default="")
+        p.add_argument("--casting-api-key", default=None)
         p.add_argument("--tts-endpoint", default="")
         p.add_argument("--tts-transfer", default="")
         p.add_argument("--voicedesign-endpoint", default="")

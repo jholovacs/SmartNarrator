@@ -14,7 +14,7 @@ from smartnarrator.analysis import registry as reg
 from smartnarrator.analysis.sanitize import reject_unknown_refs, sanitize_pass2
 from smartnarrator.analysis.validate import guard_pass2
 from smartnarrator.config import AppConfig
-from smartnarrator.llm.client import LlmClient
+from smartnarrator.llm.client import HttpLlmClient, LlmClient
 from smartnarrator.llm.schema_call import SchemaCallError, schema_call
 from smartnarrator.log import EventLogger
 from smartnarrator.paths import load_prompt, load_schema
@@ -155,11 +155,15 @@ def _locked_ranges(conn: sqlite3.Connection, chunk_id: str) -> list[tuple[int, i
 
 
 def director_client(client: LlmClient, config: AppConfig) -> LlmClient:
-    """The director's client: `pipeline.director_model` (if set) at temperature 0."""
+    """The director's client: `director` server/model (or `pipeline.director_model`) at temp 0."""
+    temp = config.director_temperature()
+    if isinstance(client, HttpLlmClient) and config.director.has_server_override():
+        return HttpLlmClient(config.llm_for("director"), temperature=temp)
     with_overrides = getattr(client, "with_overrides", None)
     if with_overrides is None:
         return client
-    return with_overrides(model_name=config.pipeline.director_model, temperature=0.0)
+    model = config.director.model_name or config.pipeline.director_model
+    return with_overrides(model_name=model, temperature=temp)
 
 
 def run_director_pass2(
@@ -191,8 +195,9 @@ def run_director_pass2(
     )
     locked = _locked_ranges(conn, chunk["id"])
     hash_parts: list[Any] = ["pass2", prompt_version, "director", artifact, request, locked]
-    if config.pipeline.director_model:
-        hash_parts.append({"director_model": config.pipeline.director_model})
+    effective_director_model = config.director.model_name or config.pipeline.director_model
+    if effective_director_model:
+        hash_parts.append({"director_model": effective_director_model})
     ihash = input_hash(*hash_parts)
 
     existing = find_valid_call(
@@ -239,14 +244,15 @@ def run_director_pass2(
         target_ids = {t["span_id"] for t in request["targets"]}
         mood_ids = set(request["mood_only"])
         cast_ids = {c["id"] for c in request["cast"]}
+        dcfg = config.llm_for("director")
         try:
             out, raw = schema_call(
                 director_client(client, config),
                 system=system,
                 user=user,
                 schema=attr.director_schema(load_schema("director.schema.json"), request),
-                json_mode=config.llm.json_mode,
-                max_retries=config.llm.max_retries,
+                json_mode=dcfg.json_mode,
+                max_retries=dcfg.max_retries,
                 guard=lambda d: reject_unknown_refs(
                     d, target_ids=target_ids, mood_ids=mood_ids, cast_ids=cast_ids
                 ),

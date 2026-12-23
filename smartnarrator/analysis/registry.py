@@ -9,6 +9,7 @@ from typing import Any
 
 from smartnarrator.ids import new_id
 from smartnarrator.log import EventLogger
+from smartnarrator.textutil import MAX_BEAT_WORDS, is_speakable_text, split_spans, trim_span
 
 
 def normalize_alias(alias: str) -> str:
@@ -319,6 +320,7 @@ def replace_unlocked_beats(
     chunk_text: str,
     beats: list[dict[str, Any]],
     key_to_id: dict[str, str],
+    max_beat_words: int = MAX_BEAT_WORDS,
 ) -> None:
     """Delete unlocked beats for the chunk and insert Pass 2 beats (exact slices)."""
     conn.execute(
@@ -342,33 +344,45 @@ def replace_unlocked_beats(
             continue
         speaker_key = b["speaker_key"]
         speaker_id = None if speaker_key == "unknown" else key_to_id.get(speaker_key)
-        raw_text = chunk_text[b["start"] : b["end"]]
-        conn.execute(
-            """
-            INSERT INTO audio_beats (
-                id, job_id, chapter_id, chunk_id, beat_order, beat_type,
-                speaker_id, speaker_label, start_offset, end_offset, raw_text,
-                tts_ready_text, tenor_mood_tone, delivery_notes, pause_after_ms,
-                status, content_hash, retry_count, last_error, is_user_locked
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PENDING', NULL, 0, NULL, 0)
-            """,
-            (
-                new_id(),
-                job_id,
-                chapter_id,
-                chunk_id,
-                b["beat_order"],
-                beat_type,
-                speaker_id,
-                speaker_key,
-                abs_start,
-                abs_end,
-                raw_text,
-                b.get("tenor_mood_tone") or "",
-                json.dumps(b.get("delivery_notes") or {}, ensure_ascii=False, sort_keys=True),
-                int(b.get("pause_after_ms") or 0),
-            ),
-        )
+        # Beats never begin or end on whitespace or quotation marks; the marks stay in the
+        # manuscript, but not in the beat's span or text.
+        t_start, t_end = trim_span(chunk_text, b["start"], b["end"])
+        if not is_speakable_text(chunk_text[t_start:t_end]):
+            continue  # nothing left to say once the marks and whitespace are gone
+        # Long beats are split into ~MAX_BEAT_WORDS-word pieces of whole sentences; only the
+        # last piece keeps the beat's pause.
+        pieces = [
+            (t_start + a, t_start + z)
+            for a, z in split_spans(chunk_text[t_start:t_end], max_beat_words)
+        ]
+        for n, (p_start, p_end) in enumerate(pieces):
+            raw_text = chunk_text[p_start:p_end]
+            conn.execute(
+                """
+                INSERT INTO audio_beats (
+                    id, job_id, chapter_id, chunk_id, beat_order, beat_type,
+                    speaker_id, speaker_label, start_offset, end_offset, raw_text,
+                    tts_ready_text, tenor_mood_tone, delivery_notes, pause_after_ms,
+                    status, content_hash, retry_count, last_error, is_user_locked
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PENDING', NULL, 0, NULL, 0)
+                """,
+                (
+                    new_id(),
+                    job_id,
+                    chapter_id,
+                    chunk_id,
+                    b["beat_order"],
+                    beat_type,
+                    speaker_id,
+                    speaker_key,
+                    chunk_start + p_start,
+                    chunk_start + p_end,
+                    raw_text,
+                    b.get("tenor_mood_tone") or "",
+                    json.dumps(b.get("delivery_notes") or {}, ensure_ascii=False, sort_keys=True),
+                    int(b.get("pause_after_ms") or 0) if n == len(pieces) - 1 else 0,
+                ),
+            )
     ordered = conn.execute(
         "SELECT id FROM audio_beats WHERE chunk_id = ? ORDER BY start_offset, end_offset",
         (chunk_id,),

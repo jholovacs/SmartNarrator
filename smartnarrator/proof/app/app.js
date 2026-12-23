@@ -38,6 +38,12 @@
     voices: { profiles: [], references: [] },
     index: 0,
     onlyUnproofed: false,
+    beatFilter: "all",
+    dirAudit: null,
+    bannerDismissedId: null,
+    auditPollTick: 0,
+    attribFilter: "todo",
+    attribSel: new Set(),
     busy: false,
     busyTimer: null,
     busyStarted: 0,
@@ -128,9 +134,47 @@
     return data;
   }
 
+  function formatDurationShort(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60) return rem ? `${m}m ${rem}s` : `${m}m`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
+  }
+
+  function formatEta(sec) {
+    if (sec === null || sec === undefined) return "";
+    const s = Math.max(1, Math.round(Number(sec)));
+    if (s < 60) return `~${s}s left`;
+    const m = Math.round(s / 60);
+    if (m < 60) return `~${m} min left`;
+    const h = Math.floor(m / 60);
+    return `~${h}h ${m % 60}m left`;
+  }
+
+  function auditBeatInfo(beatId) {
+    const entry = state.dirAudit?.beats?.[beatId];
+    if (!entry || entry.error || entry.dismissed) {
+      return { entry: entry || null, hasSpeakerDiff: false, hasAnyDiff: false };
+    }
+    const diffs = entry.diffs || {};
+    const hasAnyDiff = Object.keys(diffs).some((k) => k !== "no_proposal");
+    return { entry, hasSpeakerDiff: Boolean(diffs.speaker), hasAnyDiff };
+  }
+
   function visibleBeats() {
-    if (!state.onlyUnproofed) return state.beats;
-    return state.beats.filter((b) => !b.empty && !b.proof_ok);
+    if (state.beatFilter === "unproofed" || state.onlyUnproofed) {
+      return state.beats.filter((b) => !b.empty && !b.proof_ok);
+    }
+    if (state.beatFilter === "dir_speaker") {
+      return state.beats.filter((b) => auditBeatInfo(b.id).hasSpeakerDiff);
+    }
+    if (state.beatFilter === "dir_any") {
+      return state.beats.filter((b) => auditBeatInfo(b.id).hasAnyDiff);
+    }
+    return state.beats;
   }
 
   function currentBeat() {
@@ -155,12 +199,14 @@
     state.tab = name;
     $("viewProjects").hidden = name !== "projects";
     $("viewProof").hidden = name !== "proof";
+    $("viewAttrib").hidden = name !== "attrib";
     $("viewVoices").hidden = name !== "voices";
     $("viewFinishing").hidden = name !== "finishing";
     $("viewPipeline").hidden = name !== "pipeline";
     for (const [id, tab] of [
       ["tabProjects", "projects"],
       ["tabProof", "proof"],
+      ["tabAttrib", "attrib"],
       ["tabVoices", "voices"],
       ["tabFinishing", "finishing"],
       ["tabPipeline", "pipeline"],
@@ -170,6 +216,7 @@
       $(id).setAttribute("aria-selected", on ? "true" : "false");
     }
     if (name === "finishing") updateFinishingPanel();
+    if (name === "attrib") renderAttrib();
     if (name !== "finishing") stopDryRun({ keepIndex: true });
     if (name === "projects") {
       loadProjects().catch((err) => setPipelineStatus(String(err.message || err)));
@@ -317,6 +364,15 @@
     }
     const where = (endpoint, remote, local) =>
       !endpoint ? local : `${remote ? "remote server" : "local server"} ${endpoint}`;
+    const fmtLlm = (info) => {
+      if (!info) return "";
+      const eps = info.endpoints || [];
+      const host = eps.length > 1 ? `${eps[0]} (+${eps.length - 1} more)` : eps[0] || "";
+      return `${info.model}${host ? ` @ ${host}` : ""}`;
+    };
+    const castLlm = fmtLlm(e.llm?.casting);
+    const dirLlm = fmtLlm(e.llm?.director);
+    const showDir = dirLlm && dirLlm !== castLlm;
     $("engineInfo").innerHTML = `
       <span><strong>Speech (IndexTTS):</strong> ${escapeHtml(
         e.tts.endpoint ? where(e.tts.endpoint, e.tts.remote, "") : `${e.tts.engine} engine (no server)`
@@ -324,7 +380,9 @@
       <span><strong>Takes (VoiceDesign):</strong> ${escapeHtml(
         where(e.voicedesign.endpoint, e.voicedesign.remote, "this computer (vendor/qwen-tts)")
       )}</span>
-      <span class="sub">Change in config.yaml (<code>tts.endpoint</code>, <code>voicedesign.endpoint</code>) or <code>make config</code>.</span>`;
+      ${castLlm ? `<span><strong>Casting LLM:</strong> ${escapeHtml(castLlm)}</span>` : ""}
+      ${showDir ? `<span><strong>Director LLM:</strong> ${escapeHtml(dirLlm)}</span>` : ""}
+      <span class="sub">Change in config.yaml (<code>llm</code>, <code>director</code>, <code>casting</code>, <code>tts.endpoint</code>, <code>voicedesign.endpoint</code>) or <code>make config</code>.</span>`;
   }
 
   function renderCastOverview() {
@@ -714,7 +772,63 @@
     if (cur?.speaker?.entity_key) sel.value = cur.speaker.entity_key;
   }
 
+  function renderAuditSummary() {
+    const el = $("dirAuditSummary");
+    const btn = $("btnDirAuditStory");
+    if (!el) return;
+    const a = state.dirAudit;
+    if (!a || !a.has_audit) {
+      el.textContent = "No story-wide audit yet — click Audit story to check every dialogue beat in the background.";
+      if (btn) btn.textContent = "Audit story";
+      return;
+    }
+    const incomplete = a.audited + (a.skipped_no_quotes || 0) < a.total_dialogue;
+    if (btn) btn.textContent = incomplete ? "Resume audit" : "Re-audit errors";
+    const parts = [`Audit: ${a.audited}/${a.total_dialogue} dialogue beats`];
+    if (a.speaker_diffs) parts.push(`${a.speaker_diffs} speaker diff${a.speaker_diffs === 1 ? "" : "s"}`);
+    if (a.any_diffs) parts.push(`${a.any_diffs} total diff${a.any_diffs === 1 ? "" : "s"}`);
+    if (a.errors) parts.push(`${a.errors} failed`);
+    el.innerHTML = `${escapeHtml(parts.join(" · "))}${
+      a.speaker_diffs
+        ? ' · <button type="button" class="dir-audit-link" id="btnFilterSpkDiffs">Show speaker diffs</button>'
+        : ""
+    }`;
+    const link = $("btnFilterSpkDiffs");
+    if (link) {
+      link.onclick = () => {
+        setBeatFilter("dir_speaker");
+      };
+    }
+  }
+
+  function setBeatFilter(mode) {
+    state.beatFilter = mode;
+    state.onlyUnproofed = mode === "unproofed";
+    if ($("onlyUnproofed")) $("onlyUnproofed").checked = state.onlyUnproofed;
+    if ($("beatFilter")) $("beatFilter").value = mode;
+    state.index = 0;
+    render();
+  }
+
   function renderList() {
+    const unproofedCount = state.beats.filter((b) => !b.empty && !b.proof_ok).length;
+    const spkCount = state.dirAudit?.speaker_diffs || 0;
+    const anyCount = state.dirAudit?.any_diffs || 0;
+    const sel = $("beatFilter");
+    if (sel) {
+      const labels = {
+        all: `All beats (${state.beats.length})`,
+        unproofed: `Unproofed only (${unproofedCount})`,
+        dir_speaker: `Director: speaker differs (${spkCount})`,
+        dir_any: `Director: any difference (${anyCount})`,
+      };
+      for (const opt of sel.options) {
+        if (labels[opt.value]) opt.textContent = labels[opt.value];
+      }
+      sel.value = state.beatFilter;
+    }
+    renderAuditSummary();
+
     const vis = visibleBeats();
     const cur = currentBeat();
     const list = $("beatList");
@@ -723,10 +837,21 @@
         const text = (b.tts_ready_text || b.raw_text || "").replace(/\s+/g, " ").trim();
         const active = cur && b.id === cur.id ? "active" : "";
         const ok = b.proof_ok ? "ok" : "";
+        const ai = auditBeatInfo(b.id);
+        let badge = "";
+        if (ai.hasSpeakerDiff) {
+          const who = ai.entry?.diffs?.speaker?.director || "other";
+          badge = `<span class="audit-flag audit-spk" title="Director suggests speaker: ${escapeAttr(
+            who
+          )}">⇄ spk</span>`;
+        } else if (ai.hasAnyDiff) {
+          badge = `<span class="audit-flag audit-tone" title="Director mood/delivery differs">⇄</span>`;
+        }
         return `<li class="${active} ${ok}" data-id="${escapeAttr(b.id)}" data-vis="${i}">
           <span class="idx">${i + 1}</span>
           <span class="mark">${b.proof_ok ? "✓" : "·"}</span>
           <span class="preview">${escapeHtml(text.slice(0, 90) || "(empty)")}</span>
+          ${badge}
         </li>`;
       })
       .join("");
@@ -809,6 +934,13 @@
       state.dirResult = null;
       renderDirResult();
     }
+    if (!state.dirResult) {
+      const ai = auditBeatInfo(beat.id);
+      if (ai.hasAnyDiff && ai.entry?.proposal) {
+        state.dirResult = ai.entry;
+        renderDirResult();
+      }
+    }
     state.suppressAutosave = true;
     $("beatType").textContent = beat.beat_type || "";
     $("speakerChip").textContent = beat.speaker?.canonical_name || beat.speaker_label || "?";
@@ -825,8 +957,181 @@
     state.suppressAutosave = false;
   }
 
+  // ---- Attribution review (bulk director + per-line verification) ----
+
+  function attribEntries() {
+    const a = state.dirAudit || {};
+    const audit = a.beats || {};
+    const reviewed = new Set(a.reviewed_ids || []);
+    return state.beats
+      .map((b, i) => ({ beat: b, n: i + 1 }))
+      .filter((r) => r.beat.beat_type === "dialogue" && !r.beat.empty)
+      .map((r) => ({ ...r, info: audit[r.beat.id] || null, reviewed: reviewed.has(r.beat.id) }));
+  }
+
+  function openDiffs(r) {
+    if (!r.info || r.info.error || r.info.dismissed) return {};
+    const d = r.info.diffs || {};
+    return "no_proposal" in d ? {} : d;
+  }
+
+  function attribVisible(entries) {
+    const f = state.attribFilter || "todo";
+    return entries.filter((r) => {
+      if (f === "todo") return !r.reviewed;
+      if (f === "diff") return Object.keys(openDiffs(r)).length > 0;
+      if (f === "speaker") return "speaker" in openDiffs(r);
+      if (f === "applied") return Boolean(r.info?.applied);
+      if (f === "reviewed") return r.reviewed;
+      return true;
+    });
+  }
+
+  function castOptions(selected) {
+    const seen = new Set();
+    return state.cast
+      .filter((c) => c.entity_key && !seen.has(c.entity_key) && seen.add(c.entity_key))
+      .map(
+        (c) =>
+          `<option value="${escapeAttr(c.entity_key)}"${c.entity_key === selected ? " selected" : ""}>${escapeHtml(
+            c.canonical_name || c.entity_key
+          )}</option>`
+      )
+      .join("");
+  }
+
+  function attribDirectorCell(r) {
+    const info = r.info;
+    if (!info) return '<span class="sub">not run yet</span>';
+    if (info.error) {
+      return info.no_quotes
+        ? '<span class="sub">no quoted speech — nothing to attribute</span>'
+        : `<span class="warn" title="${escapeAttr(info.error)}">director failed — re-run to retry</span>`;
+    }
+    const lead = (info.spans || []).find((s) => s.proposed)?.proposed || null;
+    const why = lead?.evidence
+      ? `<span class="attrib-reason" title="${escapeAttr(lead.evidence)}">“${escapeHtml(lead.evidence)}”</span>`
+      : info.reasons_missing
+        ? '<span class="sub">no reason saved — re-run the director</span>'
+        : "";
+    const bits = [];
+    if (info.applied) {
+      bits.push(
+        `<span class="ok">applied: ${escapeHtml((info.applied.fields || []).join(", "))}</span> <button type="button" class="link-btn" data-act="undo">undo</button>`
+      );
+    } else if (info.dismissed) {
+      bits.push('<span class="sub">you kept yours</span>');
+    } else if (!Object.keys(openDiffs(r)).length) {
+      bits.push('<span class="ok">agrees</span>');
+    }
+    return `${bits.join(" ")}${why ? `<div>${why}</div>` : ""}`;
+  }
+
+  function attribRowHtml(r) {
+    const b = r.beat;
+    const d = openDiffs(r);
+    const prop = r.info?.proposal || {};
+    const lead = (r.info?.spans || []).find((s) => s.proposed)?.proposed || null;
+    const cur = b.speaker?.entity_key || b.speaker_label || "";
+    const sugg = (field, label) =>
+      `<button type="button" class="sugg" data-take="${field}" title="Use the director's ${field}">→ ${escapeHtml(label)}</button>`;
+    const spkSugg = d.speaker ? sugg("speaker", `${d.speaker.director}${dirConf(lead?.confidence)}`) : "";
+    const moodSugg = d.mood ? sugg("mood", prop.tenor_mood_tone || "neutral") : "";
+    const delSugg = d.delivery ? sugg("delivery", deliveryBrief(prop.delivery_notes)) : "";
+    const text = (b.raw_text || b.tts_ready_text || "").replace(/\s+/g, " ").trim();
+    const checked = state.attribSel.has(b.id) ? " checked" : "";
+    return `<tr data-id="${escapeAttr(b.id)}" class="${r.reviewed ? "reviewed" : ""}${d.speaker ? " spk-diff" : ""}">
+      <td><input type="checkbox" data-sel${checked} aria-label="Select line ${r.n}" /></td>
+      <td class="attrib-line"><span class="sub">#${r.n}</span> <a href="#" data-open title="Open in Proof">${escapeHtml(
+        text.length > 220 ? `${text.slice(0, 220)}…` : text
+      )}</a></td>
+      <td><select data-f="speaker">${castOptions(cur)}</select>${spkSugg}</td>
+      <td><input type="text" data-f="mood" value="${escapeAttr(b.tenor_mood_tone || "")}" placeholder="neutral" />${moodSugg}</td>
+      <td><span class="sub">${escapeHtml(deliveryBrief(b.delivery_notes || {}))}</span>${delSugg}</td>
+      <td class="attrib-dir">${attribDirectorCell(r)}</td>
+      <td><button type="button" data-act="review" class="${r.reviewed ? "" : "primary"}">${
+        r.reviewed ? "Unmark" : "✓ Reviewed"
+      }</button></td>
+    </tr>`;
+  }
+
+  function renderAttrib() {
+    if (state.tab !== "attrib") return;
+    const a = state.dirAudit || {};
+    const entries = attribEntries();
+    const shown = attribVisible(entries);
+    const open = entries.filter((r) => Object.keys(openDiffs(r)).length).length;
+    const spk = entries.filter((r) => "speaker" in openDiffs(r)).length;
+    const reviewed = entries.filter((r) => r.reviewed).length;
+    const ran = entries.filter((r) => r.info).length;
+    $("attribSummary").textContent = entries.length
+      ? `${reviewed} / ${entries.length} dialogue lines reviewed · director run on ${ran} · ${open} open disagreement${
+          open === 1 ? "" : "s"
+        }${spk ? ` (${spk} on speaker)` : ""}${a.applied ? ` · ${a.applied} changed by the director` : ""}`
+      : "No dialogue beats in this project yet.";
+    const live = new Set(shown.map((r) => r.beat.id));
+    for (const id of [...state.attribSel]) if (!live.has(id)) state.attribSel.delete(id);
+    $("attribRows").innerHTML = shown.length
+      ? shown.map(attribRowHtml).join("")
+      : `<tr><td colspan="7" class="hint">Nothing here for this filter.</td></tr>`;
+    $("attribSelAll").checked = shown.length > 0 && shown.every((r) => state.attribSel.has(r.beat.id));
+    const n = state.attribSel.size;
+    $("attribSelCount").textContent = n ? `${n} selected` : "";
+    $("btnAttribApplySel").disabled = !n;
+    $("btnAttribReviewSel").disabled = !n;
+    $("btnAttribKeepSel").disabled = !n;
+    $("btnAttribApplyAll").disabled = !open;
+  }
+
+  function setAttribStatus(msg) {
+    $("attribStatus").textContent = msg || "";
+  }
+
+  function applyFieldsChosen() {
+    return [...document.querySelectorAll("input[data-apply-field]")].filter((el) => el.checked).map((el) => el.dataset.applyField);
+  }
+
+  async function attribApply(beatIds, fields) {
+    if (!fields.length) throw new Error("Tick at least one of speaker, mood or delivery to apply.");
+    const res = await api("/api/director-audit/apply", {
+      method: "POST",
+      body: JSON.stringify({ beat_ids: beatIds, fields }),
+    });
+    state.dirAudit = res;
+    await refreshBeats();
+    const skipped = (res.skipped || []).length;
+    setAttribStatus(
+      `Applied the director's ${fields.join(", ")} to ${res.applied_now} line${res.applied_now === 1 ? "" : "s"}${
+        skipped ? ` · ${skipped} skipped (${res.skipped[0].reason})` : ""
+      }. Use “undo” on any line to restore your value.`
+    );
+  }
+
+  async function refreshBeats() {
+    const data = await api("/api/job");
+    state.beats = data.beats || state.beats;
+    render();
+  }
+
+  async function attribPatch(beatId, patch) {
+    const data = await api(`/api/beats/${beatId}/patch`, { method: "POST", body: JSON.stringify(patch) });
+    replaceBeat(data.beat);
+    await loadDirectorAudit();
+    render();
+    setAttribStatus("Saved.");
+  }
+
+  async function attribReview(beatIds, reviewed) {
+    state.dirAudit = await api("/api/director-audit/review", {
+      method: "POST",
+      body: JSON.stringify({ beat_ids: beatIds, reviewed }),
+    });
+    render();
+  }
+
   function render() {
     updateProgress();
+    renderAttrib();
     renderCast();
     renderList();
     fillInspector(currentBeat());
@@ -839,6 +1144,8 @@
     state.job = null;
     state.beats = [];
     state.cast = [];
+    state.dirAudit = null;
+    state.dirResult = null;
     state.index = 0;
     state.scriptText = "";
     $("scriptPreview").textContent = "Generate a script to preview it here.";
@@ -847,6 +1154,18 @@
     $("linkAudiobook").hidden = true;
     $("titleInput").value = "";
     setFinishStatus("");
+  }
+
+  async function loadDirectorAudit() {
+    if (!state.activeJob) {
+      state.dirAudit = null;
+      return;
+    }
+    try {
+      state.dirAudit = await api("/api/director-audit");
+    } catch {
+      state.dirAudit = null;
+    }
   }
 
   async function loadJob() {
@@ -858,10 +1177,15 @@
     }
     setStatus("Loading…");
     await api("/api/ready", { method: "POST", body: "{}" });
-    const [data, voices] = await Promise.all([api("/api/job"), api("/api/voices")]);
+    const [data, voices, audit] = await Promise.all([
+      api("/api/job"),
+      api("/api/voices"),
+      api("/api/director-audit").catch(() => null),
+    ]);
     state.job = data;
     state.beats = data.beats || [];
     state.cast = data.cast || voices.cast || [];
+    state.dirAudit = audit;
     state.voices = {
       profiles: voices.profiles || [],
       references: voices.references || [],
@@ -1293,26 +1617,96 @@
     $("projectsStatus").textContent = msg || "";
   }
 
+  function formatTaskProgress(t, running) {
+    const p = t?.progress || {};
+    const hasTotal = p.total !== null && p.total !== undefined && p.total > 0;
+    const step = hasTotal
+      ? `${p.done ?? 0} / ${p.total} ${p.unit || "steps"}${
+          p.pct !== null && p.pct !== undefined ? ` (${p.pct}%)` : ""
+        }`
+      : running
+        ? "working…"
+        : t?.status || "";
+    const metaParts = [];
+    if (p.elapsed_s !== null && p.elapsed_s !== undefined && p.elapsed_s >= 1) {
+      metaParts.push(`${formatDurationShort(p.elapsed_s)} elapsed`);
+    }
+    if (running && p.eta_s) {
+      metaParts.push(formatEta(p.eta_s));
+    }
+    return {
+      hasTotal,
+      pct: hasTotal ? Math.min(100, Math.max(0, Number(p.pct || 0))) : null,
+      step,
+      meta: metaParts.join(" · "),
+      detail: p.detail || (t?.error ? t.error : ""),
+    };
+  }
+
   function renderTask(data) {
     const t = data.current;
     const running = Boolean(data.running);
     $("taskDot").hidden = !running;
     $("btnTaskCancel").disabled = !running;
-    for (const id of ["btnTaskResume", "btnTaskCast", "btnTaskSynth", "btnTaskMaster"]) {
-      $(id).disabled = running || !state.activeJob;
+    for (const id of ["btnTaskResume", "btnTaskAudit", "btnTaskCast", "btnTaskSynth", "btnTaskMaster"]) {
+      if ($(id)) $(id).disabled = running || !state.activeJob;
     }
+    if ($("btnDirAuditStory")) $("btnDirAuditStory").disabled = running || !state.activeJob;
+    if ($("btnAttribRun")) $("btnAttribRun").disabled = running || !state.activeJob;
     $("btnIngest").disabled = running;
+
+    const banner = $("taskBanner");
+    const progWrap = $("taskProgressWrap");
+    if (!t || (!running && state.bannerDismissedId === t.id)) {
+      if (banner) banner.hidden = true;
+    } else if (banner) {
+      const info = formatTaskProgress(t, running);
+      banner.hidden = false;
+      banner.classList.toggle("is-failed", t.status === "failed" || t.status === "cancelled");
+      banner.classList.toggle("is-done", t.status === "succeeded");
+      $("taskBannerTitle").textContent = running
+        ? `${t.action} · ${info.step}`
+        : `${t.action}: ${t.status}${info.hasTotal ? ` · ${info.step}` : ""}`;
+      $("taskBannerMeta").textContent = info.meta;
+      $("taskBannerDetail").textContent = info.detail;
+      $("btnBannerCancel").hidden = !running;
+      $("btnBannerDismiss").hidden = running;
+      const fill = $("taskBannerFill");
+      if (running && info.pct === null) {
+        fill.classList.add("indeterminate");
+        fill.style.width = "28%";
+      } else {
+        fill.classList.remove("indeterminate");
+        fill.style.width = `${info.pct !== null ? info.pct : t.status === "succeeded" ? 100 : 0}%`;
+      }
+    }
+
     const label = $("taskLabel");
     label.classList.remove("task-failed", "task-ok");
     if (!t) {
       label.textContent = "Idle";
       $("taskCommand").textContent = "";
+      if (progWrap) progWrap.hidden = true;
     } else {
+      const info = formatTaskProgress(t, running);
       const when = t.ended_at ? ` · ended ${t.ended_at}` : ` · started ${t.started_at}`;
       const code = t.returncode === null || t.returncode === undefined ? "" : ` (exit ${t.returncode})`;
       label.textContent = `${t.action}: ${t.status}${code}${when}`;
       if (t.status === "failed" || t.status === "cancelled") label.classList.add("task-failed");
       if (t.status === "succeeded") label.classList.add("task-ok");
+      if (progWrap) {
+        progWrap.hidden = false;
+        $("taskProgressStep").textContent = info.step;
+        $("taskProgressEta").textContent = info.meta;
+        const pBar = $("taskProgressBar");
+        if (running && info.pct === null) {
+          pBar.classList.add("indeterminate");
+          pBar.style.width = "28%";
+        } else {
+          pBar.classList.remove("indeterminate");
+          pBar.style.width = `${info.pct !== null ? info.pct : t.status === "succeeded" ? 100 : 0}%`;
+        }
+      }
       $("taskCommand").textContent = `smartnarrator ${t.command}  ·  log: ${t.log_path}`;
       const log = $("taskLog");
       const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
@@ -1351,7 +1745,12 @@
       return;
     }
     if (t.job_id && t.job_id === state.activeJob && !state.busy) {
-      await loadJob();
+      if (t.action === "director-audit") {
+        await loadDirectorAudit();
+        render();
+      } else {
+        await loadJob();
+      }
     }
     setPipelineStatus(
       t.status === "succeeded"
@@ -1382,6 +1781,18 @@
       state.taskSeenStatus = t.status;
       if (changed && wasRunning && t.status !== "running") {
         await onTaskFinished(t).catch((err) => setPipelineStatus(String(err.message || err)));
+      } else if (
+        data.running &&
+        t.action === "director-audit" &&
+        t.job_id === state.activeJob &&
+        !state.busy
+      ) {
+        state.auditPollTick = (state.auditPollTick + 1) % 5;
+        if (state.auditPollTick === 0) {
+          await loadDirectorAudit();
+          renderList();
+          renderAttrib();
+        }
       }
     }
     if (data.running) state.taskTimer = setTimeout(pollTasks, 1500);
@@ -1392,6 +1803,7 @@
       method: "POST",
       body: JSON.stringify({ action, options }),
     });
+    state.bannerDismissedId = null;
     state.taskSeenId = data.task.id;
     state.taskSeenStatus = "running";
     setPipelineStatus(`Started: smartnarrator ${data.task.command}`);
@@ -1895,14 +2307,19 @@
       body: JSON.stringify({ at }),
     });
     await loadJob();
-    const leftId = data.left?.id;
-    if (leftId) {
+    const keepId = data.left?.id || data.right?.id;
+    if (keepId) {
       const vis = visibleBeats();
-      const idx = vis.findIndex((b) => b.id === leftId);
+      const idx = vis.findIndex((b) => b.id === keepId);
       state.index = idx >= 0 ? idx : 0;
       render();
     }
-    setStatus("Split — set speakers if needed, then Re-synth both sides");
+    const dropped = (data.removed_ids || []).length;
+    setStatus(
+      dropped
+        ? "Split — one side had nothing speakable left (only quotes or punctuation), so it was deleted."
+        : "Split — set speakers if needed, then Re-synth both sides"
+    );
   }
 
   async function doMerge() {
@@ -2002,31 +2419,73 @@
         </li>`;
       })
       .join("");
+    const changed = prop
+      ? {
+          speaker: (cur.speaker_entity_key || "") !== (prop.speaker_entity_key || ""),
+          mood: (cur.tenor_mood_tone || "").trim().toLowerCase() !== (prop.tenor_mood_tone || "").trim().toLowerCase(),
+          delivery: deliveryBrief(cur.delivery_notes) !== deliveryBrief(prop.delivery_notes),
+        }
+      : { speaker: false, mood: false, delivery: false };
+    const lead = (r.spans || []).find((s) => s.proposed)?.proposed || null;
+    const objections = [];
+    if (changed.speaker) {
+      objections.push(
+        `<li><strong>Speaker:</strong> you have <em>${escapeHtml(nameOf(cur.speaker_entity_key))}</em>; the director thinks <em>${escapeHtml(
+          nameOf(prop.speaker_entity_key)
+        )}</em> is speaking ${dirConf(lead?.confidence)}</li>`
+      );
+    }
+    if (changed.mood) {
+      objections.push(
+        `<li><strong>Mood:</strong> <em>${escapeHtml(cur.tenor_mood_tone || "neutral")}</em> → <em>${escapeHtml(prop.tenor_mood_tone)}</em></li>`
+      );
+    }
+    if (changed.delivery) {
+      objections.push(
+        `<li><strong>Delivery:</strong> ${escapeHtml(deliveryBrief(cur.delivery_notes))} → ${escapeHtml(deliveryBrief(prop.delivery_notes))}</li>`
+      );
+    }
+    const why = lead?.evidence
+      ? `<p class="dir-why"><span class="sub">Director's reason:</span> “${escapeHtml(lead.evidence)}”</p>`
+      : r.reasons_missing
+        ? '<p class="hint warn">This suggestion is from an older audit that did not save the director\'s reasoning. Click “Re-run director” (or resume the story audit) to see why.</p>'
+        : "";
+    const summary = prop
+      ? objections.length
+        ? `<ul class="dir-objections">${objections.join("")}</ul>${why}`
+        : `<p class="hint">The director agrees with what this beat already has.</p>${why}`
+      : '<p class="hint warn">The director gave no usable answer for this beat.</p>';
+    const pick = (field, label, curTxt, propTxt, defaultOn) =>
+      changed[field]
+        ? `<tr class="changed"><td><label class="check"><input type="checkbox" data-dir-take="${field}"${
+            defaultOn ? " checked" : ""
+          } /> ${label}</label></td><td>${escapeHtml(curTxt)}</td><td>${escapeHtml(propTxt)}</td></tr>`
+        : `<tr><td>${label}</td><td>${escapeHtml(curTxt)}</td><td>${escapeHtml(propTxt)}</td></tr>`;
     const diff = prop
       ? `<table class="dir-diff">
-          <tr><th></th><th>Current</th><th>Director</th></tr>
-          <tr class="${cur.speaker_entity_key === prop.speaker_entity_key ? "" : "changed"}"><td>Speaker</td>
-            <td>${escapeHtml(nameOf(cur.speaker_entity_key))}</td><td>${escapeHtml(nameOf(prop.speaker_entity_key))}</td></tr>
-          <tr class="${(cur.tenor_mood_tone || "") === prop.tenor_mood_tone ? "" : "changed"}"><td>Mood</td>
-            <td>${escapeHtml(cur.tenor_mood_tone || "neutral")}</td><td>${escapeHtml(prop.tenor_mood_tone)}</td></tr>
-          <tr class="${deliveryBrief(cur.delivery_notes) === deliveryBrief(prop.delivery_notes) ? "" : "changed"}"><td>Delivery</td>
-            <td>${escapeHtml(deliveryBrief(cur.delivery_notes))}</td><td>${escapeHtml(deliveryBrief(prop.delivery_notes))}</td></tr>
-        </table>`
+          <tr><th>Take director's?</th><th>Yours</th><th>Director</th></tr>
+          ${pick("speaker", "Speaker", nameOf(cur.speaker_entity_key), nameOf(prop.speaker_entity_key), false)}
+          ${pick("mood", "Mood", cur.tenor_mood_tone || "neutral", prop.tenor_mood_tone, true)}
+          ${pick("delivery", "Delivery", deliveryBrief(cur.delivery_notes), deliveryBrief(prop.delivery_notes), true)}
+        </table>
+        ${changed.speaker ? '<p class="hint">Speaker changes are unticked by default — tick it only if you agree.</p>' : ""}`
       : "";
+    const anyChanged = changed.speaker || changed.mood || changed.delivery;
     box.innerHTML = `
-      <div class="dir-head"><strong>Director's take</strong>
+      <div class="dir-head"><strong>Director's take${r.from_audit ? " · story audit" : ""}</strong>
         <span class="sub">${escapeHtml(r.model || "")}${r.note ? ` · hint: “${escapeHtml(r.note)}”` : ""}</span></div>
-      <ul class="dir-spans">${rows}</ul>
+      ${summary}
       ${
         r.speakers_disagree
-          ? '<p class="hint warn">The director gave different speakers for lines inside this beat. Applying uses the first line; split the beat to set the others separately.</p>'
+          ? '<p class="hint warn">The director gave different speakers for lines inside this beat. Taking its speaker uses the first line; split the beat to set the others separately.</p>'
           : ""
       }
       ${diff}
+      <details class="dir-detail"><summary>Per-line detail</summary><ul class="dir-spans">${rows}</ul></details>
       <div class="row">
-        <button type="button" id="btnDirApply" class="primary"${prop ? "" : " disabled"}>Apply</button>
-        <button type="button" id="btnDirApplySynth"${prop ? "" : " disabled"}>Apply &amp; re-synth</button>
-        <button type="button" id="btnDirDismiss">Dismiss</button>
+        <button type="button" id="btnDirApply" class="primary"${anyChanged ? "" : " disabled"}>Use ticked</button>
+        <button type="button" id="btnDirApplySynth"${anyChanged ? "" : " disabled"}>Use ticked &amp; re-synth</button>
+        <button type="button" id="btnDirDismiss">Keep mine</button>
       </div>`;
     box.hidden = false;
     $("btnDirApply").onclick = () =>
@@ -2037,9 +2496,36 @@
         detail: "Saving the director's values, then calling IndexTTS for this line.",
       });
     $("btnDirDismiss").onclick = () => {
+      const beatId = r.beat_id;
       state.dirResult = null;
       renderDirResult();
+      keepMine(beatId)
+        .then(() => setStatus("Kept your values — the director's suggestion is set aside for this beat."))
+        .catch((err) => setStatus(String(err.message || err)));
     };
+  }
+
+  async function keepMine(beatId) {
+    if (!beatId || !state.dirAudit?.beats?.[beatId]) return;
+    state.dirAudit = await api("/api/director-audit/dismiss", {
+      method: "POST",
+      body: JSON.stringify({ beat_id: beatId, dismissed: true }),
+    });
+    render();
+  }
+
+  async function confirmDirectorReviewed(what) {
+    const open = state.dirAudit?.any_diffs || 0;
+    if (!open) return true;
+    const spk = state.dirAudit?.speaker_diffs || 0;
+    const ok = await askDialog({
+      title: "Unreviewed director suggestions",
+      html: `<p>${open} beat${open === 1 ? " has" : "s have"} director suggestions you haven't accepted or set aside${
+        spk ? ` (${spk} about who is speaking)` : ""
+      }.</p><p>${escapeHtml(what)} will use <strong>your current values</strong> for those beats. Review them on the Proof tab with the filter “Director: any difference”, or continue now.</p>`,
+      okLabel: "Continue with my values",
+    });
+    return Boolean(ok);
   }
 
   async function runDirector() {
@@ -2062,18 +2548,25 @@
     const r = state.dirResult;
     const beat = currentBeat();
     if (!r?.proposal || !beat || beat.id !== r.beat_id) throw new Error("Re-run the director for this beat first");
+    const take = {};
+    for (const el of $("dirResult").querySelectorAll("input[data-dir-take]")) take[el.dataset.dirTake] = el.checked;
+    const offered = Object.keys(take);
+    if (!offered.some((k) => take[k])) throw new Error("Tick at least one field to take, or click Keep mine.");
     const key = r.proposal.speaker_entity_key;
-    if (![...$("speakerSelect").options].some((o) => o.value === key)) {
+    if (take.speaker && ![...$("speakerSelect").options].some((o) => o.value === key)) {
       throw new Error(`The director chose "${key}", which is not in this project's cast. Pick the speaker by hand.`);
     }
     state.suppressAutosave = true;
-    $("speakerSelect").value = key;
-    $("moodInput").value = r.proposal.tenor_mood_tone || "";
-    writeDeliveryControls(r.proposal.delivery_notes);
+    if (take.speaker) $("speakerSelect").value = key;
+    if (take.mood) $("moodInput").value = r.proposal.tenor_mood_tone || "";
+    if (take.delivery) writeDeliveryControls(r.proposal.delivery_notes);
     state.suppressAutosave = false;
     await savePatch({ quiet: false });
     state.dirResult = null;
     renderDirResult();
+    await loadDirectorAudit();
+    if (offered.some((k) => !take[k])) await keepMine(r.beat_id);
+    render();
     if (resynth) await doResynth();
     else setStatus("Director's take applied — Re-synth to hear it.");
   }
@@ -2165,17 +2658,30 @@
     ingestManuscript().catch((err) => setPipelineStatus(String(err.message || err)));
   const taskButtons = {
     btnTaskResume: () => startTask("resume"),
+    btnTaskAudit: () => startTask("director-audit", { redo: $("auditRedo").checked }),
     btnTaskCast: () => startTask("cast-voices", { dry_run: $("castDryRun").checked }),
-    btnTaskSynth: () => startTask("synth"),
+    btnTaskSynth: async () => {
+      if (await confirmDirectorReviewed("Synthesis")) await startTask("synth");
+    },
     btnTaskMaster: () => startTask("master", { skip_proof: $("masterSkipProof").checked }),
   };
   for (const [id, run] of Object.entries(taskButtons)) {
     $(id).onclick = () => run().catch((err) => setPipelineStatus(String(err.message || err)));
   }
-  $("btnTaskCancel").onclick = () =>
+  const cancelRunningTask = () =>
     api("/api/tasks/cancel", { method: "POST", body: "{}" })
       .then(() => pollTasks())
       .catch((err) => setPipelineStatus(String(err.message || err)));
+  $("btnTaskCancel").onclick = cancelRunningTask;
+  $("btnBannerCancel").onclick = cancelRunningTask;
+  $("btnBannerPipeline").onclick = () => {
+    setTab("pipeline");
+    pollTasks();
+  };
+  $("btnBannerDismiss").onclick = () => {
+    state.bannerDismissedId = state.taskSeenId;
+    $("taskBanner").hidden = true;
+  };
 
   $("titleInput").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
@@ -2190,11 +2696,13 @@
   $("btnGenScript").onclick = () =>
     withBusy(generateScript, { title: "Generating script…" });
   $("btnDownloadScript").onclick = () => downloadScript();
-  $("btnBuildAudio").onclick = () =>
-    withBusy(buildAudio, {
+  $("btnBuildAudio").onclick = async () => {
+    if (!(await confirmDirectorReviewed("Build Audio"))) return;
+    await withBusy(buildAudio, {
       title: "Building audio…",
       detail: "Force re-synthesizing all speakable beats via IndexTTS.",
     });
+  };
   $("btnBuildBook").onclick = () =>
     withBusy(buildAudiobook, {
       title: "Building audiobook MP3…",
@@ -2403,9 +2911,10 @@
     }
   });
   $("onlyUnproofed").addEventListener("change", (ev) => {
-    state.onlyUnproofed = ev.target.checked;
-    state.index = 0;
-    render();
+    setBeatFilter(ev.target.checked ? "unproofed" : "all");
+  });
+  $("beatFilter").addEventListener("change", (ev) => {
+    setBeatFilter(ev.target.value);
   });
 
   ["delPace", "delIntensity", "delWhisper", "delShout", "delHesitation"].forEach((id) => {
@@ -2454,6 +2963,109 @@
       title: "Asking the director…",
       detail: "The director LLM is re-reading this line in context.",
     });
+  const attribFail = (err) => setAttribStatus(String(err.message || err));
+  $("tabAttrib").onclick = () => setTab("attrib");
+  $("attribFilter").onchange = () => {
+    state.attribFilter = $("attribFilter").value;
+    state.attribSel.clear();
+    renderAttrib();
+  };
+  $("btnAttribRun").onclick = () =>
+    startTask("director-audit", { redo: $("attribRedo").checked })
+      .then(() => setAttribStatus("Director is running over every dialogue line — rows fill in as it goes (progress at the top)."))
+      .catch(attribFail);
+  $("btnAttribApplyAll").onclick = async () => {
+    try {
+      const fields = applyFieldsChosen();
+      if (!fields.length) throw new Error("Tick at least one of speaker, mood or delivery to apply.");
+      const open = attribEntries().filter((r) => fields.some((f) => f in openDiffs(r))).length;
+      const ok = await askDialog({
+        title: "Apply the director's values",
+        html: `<p>Write the director's <strong>${escapeHtml(fields.join(", "))}</strong> onto ${open} dialogue line${
+          open === 1 ? "" : "s"
+        } where it disagrees with the current value?</p><p>Lines where you chose “Keep mine” are left alone. Each changed line can be undone individually, and Mark OK is cleared on changed lines.</p>`,
+        okLabel: "Apply",
+      });
+      if (ok) await attribApply(null, fields);
+    } catch (err) {
+      attribFail(err);
+    }
+  };
+  $("btnAttribApplySel").onclick = () => attribApply([...state.attribSel], applyFieldsChosen()).catch(attribFail);
+  $("btnAttribReviewSel").onclick = () =>
+    attribReview([...state.attribSel], true)
+      .then(() => setAttribStatus("Marked as reviewed."))
+      .catch(attribFail);
+  $("btnAttribKeepSel").onclick = async () => {
+    try {
+      const ids = [...state.attribSel].filter((id) => state.dirAudit?.beats?.[id] && !state.dirAudit.beats[id].error);
+      for (const id of ids) {
+        state.dirAudit = await api("/api/director-audit/dismiss", {
+          method: "POST",
+          body: JSON.stringify({ beat_id: id, dismissed: true }),
+        });
+      }
+      render();
+      setAttribStatus(`Kept your values on ${ids.length} line${ids.length === 1 ? "" : "s"}.`);
+    } catch (err) {
+      attribFail(err);
+    }
+  };
+  $("attribSelAll").onchange = () => {
+    const shown = attribVisible(attribEntries());
+    if ($("attribSelAll").checked) shown.forEach((r) => state.attribSel.add(r.beat.id));
+    else state.attribSel.clear();
+    renderAttrib();
+  };
+  $("attribRows").addEventListener("change", (ev) => {
+    const tr = ev.target.closest("tr[data-id]");
+    if (!tr) return;
+    const id = tr.dataset.id;
+    if (ev.target.matches("input[data-sel]")) {
+      if (ev.target.checked) state.attribSel.add(id);
+      else state.attribSel.delete(id);
+      renderAttrib();
+    } else if (ev.target.matches("select[data-f=speaker]")) {
+      attribPatch(id, { speaker_entity_key: ev.target.value }).catch(attribFail);
+    } else if (ev.target.matches("input[data-f=mood]")) {
+      attribPatch(id, { tenor_mood_tone: ev.target.value.trim() }).catch(attribFail);
+    }
+  });
+  $("attribRows").addEventListener("click", (ev) => {
+    const tr = ev.target.closest("tr[data-id]");
+    if (!tr) return;
+    const id = tr.dataset.id;
+    const take = ev.target.closest("[data-take]");
+    if (take) {
+      attribApply([id], [take.dataset.take]).catch(attribFail);
+      return;
+    }
+    const act = ev.target.closest("[data-act]")?.dataset.act;
+    if (act === "review") {
+      const reviewed = (state.dirAudit?.reviewed_ids || []).includes(id);
+      attribReview([id], !reviewed).catch(attribFail);
+    } else if (act === "undo") {
+      api("/api/director-audit/revert", { method: "POST", body: JSON.stringify({ beat_id: id }) })
+        .then(async (audit) => {
+          state.dirAudit = audit;
+          await refreshBeats();
+          setAttribStatus("Restored your previous values on that line.");
+        })
+        .catch(attribFail);
+    } else if (ev.target.closest("[data-open]")) {
+      ev.preventDefault();
+      setBeatFilter("all");
+      const idx = visibleBeats().findIndex((b) => b.id === id);
+      state.index = idx >= 0 ? idx : 0;
+      setTab("proof");
+      render();
+    }
+  });
+
+  $("btnDirAuditStory").onclick = () =>
+    startTask("director-audit", { redo: false })
+      .then(() => setStatus("Director audit started in the background — watch progress at the top."))
+      .catch((err) => setStatus(String(err.message || err)));
   $("btnAiPreview").onclick = () =>
     withBusy(() => aiRun(false), {
       title: "Ask AI preview…",

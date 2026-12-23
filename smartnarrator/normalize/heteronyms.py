@@ -134,14 +134,15 @@ def run_heteronym_llm(
     def _guard(data: dict[str, Any]) -> list[str]:
         return guard_normalize_llm(raw_text, data, candidates)
 
+    ncfg = config.llm_for("normalize")
     try:
         data, raw = schema_call(
             client,
             system=system,
             user=user,
             schema=schema,
-            json_mode=config.llm.json_mode,
-            max_retries=config.llm.max_retries,
+            json_mode=ncfg.json_mode,
+            max_retries=ncfg.max_retries,
             guard=_guard,
         )
     except SchemaCallError as exc:

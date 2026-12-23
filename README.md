@@ -8,6 +8,8 @@ Phases 0–6 and MCP are implemented. TTS defaults to a silent stub; set `tts.en
 
 ## Setup
 
+**New here?** [WORKFLOW.md](WORKFLOW.md) walks one story from manuscript to finished audiobook in Proof Studio: ingest, analysis, characters, beat editing, attribution, voices, preview, sign-off and building the book.
+
 See [PREREQUISITES.md](PREREQUISITES.md) for required tools (Python 3.11+, uv, ffmpeg, make, an OpenAI-compatible LLM) and optional GPU TTS.
 
 ```bash
@@ -62,7 +64,7 @@ uv run smartnarrator indextts-serve
 
 `config.yaml` already points at `engine: indextts2` / `http://127.0.0.1:9880`.
 
-The IndexTTS and VoiceDesign servers can also run on another machine (for example an Apple Silicon Mac): `make serve-tts SERVE_HOST=0.0.0.0` and `make serve-voicedesign SERVE_HOST=0.0.0.0` there, then `make config FORCE_CONFIG=1 TTS_ENDPOINT=http://<host>:9880 VOICEDESIGN_ENDPOINT=http://<host>:9881` here. Audio is sent over HTTP, so no shared folders are needed. See [PREREQUISITES.md](PREREQUISITES.md#running-the-tts-engines-on-another-machine).
+The IndexTTS and VoiceDesign servers can also run on another machine (for example an Apple Silicon Mac): `make serve-tts SERVE_HOST=0.0.0.0` and `make serve-voicedesign SERVE_HOST=0.0.0.0` there, then `make config FORCE_CONFIG=1 TTS_ENDPOINT=http://<host>:9880 VOICEDESIGN_ENDPOINT=http://<host>:9881` here. Audio is sent over HTTP, so no shared folders are needed. LLM roles (`llm`, `director`, `casting`, `normalize`, `proof`) can likewise point at separate OpenAI-compatible servers (`DIRECTOR_BASE_URL=...`, `CASTING_BASE_URL=...`) or a `base_urls` pool of servers for horizontal scaling. See [PREREQUISITES.md](PREREQUISITES.md#running-the-tts-engines-on-another-machine).
 
 Characters need a short reference WAV on each `voice_profiles.reference_audio_path`. Beat `tenor_mood_tone` / `delivery_notes` drive emotion. Assign in review → `import-review` → `approve` → `synth`.
 

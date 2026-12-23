@@ -1,5 +1,11 @@
 llm:
+  # Default OpenAI-compatible `/v1` server (inherited by director / casting /
+  # normalize / proof unless overridden). Comma-separated URLs or `base_urls:`
+  # distribute concurrent requests across multiple servers hosting `model_name`.
   base_url: "http://localhost:11434/v1"
+  # base_urls:
+  #   - "http://localhost:11434/v1"
+  #   - "http://other-host:11434/v1"
   api_key: ""                # optional Bearer token for hosted OpenAI-compatible endpoints
   # Must match a model installed on the server (ollama list / GET /v1/models).
   model_name: "writer-70b:latest"
@@ -8,6 +14,13 @@ llm:
   json_mode: "json_object"  # schema | json_object | prompt_only
   timeout_s: 120
   max_retries: 3
+
+director:
+  # Optional dedicated server(s) / model for the AI Director (pass-2 attribution
+  # + Proof Studio re-run). null fields inherit from `llm` (and `pipeline.director_model`).
+  base_url: null
+  api_key: null
+  model_name: null
 
 ingest:
   max_chunk_chars: 4000
@@ -88,9 +101,18 @@ pipeline:
 
 casting:
   # AI voice casting (cast-voices); independent of llm.model_name.
+  # Set `base_url` (or `base_urls`) to run casting on a separate LLM server.
+  base_url: null
+  api_key: null
   model_name: "qwen3:14b"
   temperature: 0.2
   max_retries: 1  # one retry with the exact validation errors
+
+proof:
+  # Optional dedicated server / model for Proof Studio's "Ask AI" beat assistant; null = `llm`.
+  base_url: null
+  api_key: null
+  model_name: null
 
 paths:
   work_dir: work

@@ -147,7 +147,9 @@ def cast_voices(
     report: list[dict[str, Any]] = []
     docs: dict[str, tuple[CastSlot, Path, dict[str, Any]]] = {}
 
-    for slot in selected:
+    total_slots = len(selected)
+    for slot_idx, slot in enumerate(selected, start=1):
+        _log(f"casting — slot {slot_idx}/{total_slots} ({slot.slot_slug})")
         path = casting_path(vdir, slot.slot_slug)
         entry: dict[str, Any] = {
             "slot_slug": slot.slot_slug,
@@ -180,7 +182,9 @@ def cast_voices(
             doc = previous
         else:
             if llm is None:
-                llm = HttpLlmClient(cfg.llm, model_name=model, temperature=temperature)
+                llm = HttpLlmClient(
+                    cfg.llm_for("casting"), model_name=model, temperature=temperature
+                )
             _log(f"casting {slot.slot_slug} ({slot.slot_type}) with {model}…")
             try:
                 spec, _raw = compile_acoustic_spec(

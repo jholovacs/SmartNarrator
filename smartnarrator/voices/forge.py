@@ -174,7 +174,7 @@ class SubprocessVoiceDesignRunner:
 class HttpVoiceDesignRunner:
     """Render takes on a `voicedesign-serve` server (e.g. another machine); WAVs come back inline."""
 
-    batch_size = 16
+    batch_size = 3
 
     def __init__(self, endpoint: str, *, timeout_s: float | None = 1800.0) -> None:
         self.endpoint = endpoint.rstrip("/")
@@ -221,6 +221,11 @@ class HttpVoiceDesignRunner:
                 req.out_path.parent.mkdir(parents=True, exist_ok=True)
                 req.out_path.write_bytes(base64.b64decode(res["audio_b64"]))
                 out.append(DesignResult(req.out_path, True, sample_rate=res.get("sample_rate")))
+            print(
+                f"[smartnarrator] voicedesign — take {len(out)}/{len(requests)} ({batch[-1].slot_slug})",
+                file=sys.stderr,
+                flush=True,
+            )
         return out
 
 

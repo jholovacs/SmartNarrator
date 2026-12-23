@@ -18,6 +18,7 @@ from smartnarrator.proof.service import (
     list_beats,
     list_voice_library,
     merge_beats,
+    patch_beat,
     set_character_voice,
     source_context_window,
     split_beat,
@@ -25,10 +26,12 @@ from smartnarrator.proof.service import (
 from smartnarrator.tts.stub import write_silent_wav
 
 
-def _seed(tmp_path: Path) -> tuple[str, Path]:
+def _seed(
+    tmp_path: Path, manuscript: str = "Chapter 1\n\nHello world.\n"
+) -> tuple[str, Path]:
     cfg = load_config(Path("config.example.yaml"))
     src = tmp_path / "book.txt"
-    src.write_text("Chapter 1\n\nHello world.\n", encoding="utf-8")
+    src.write_text(manuscript, encoding="utf-8")
     work = tmp_path / "work"
     summary = ingest_manuscript(src, config=cfg, work_dir=work)
     job_id = summary["job_id"]
@@ -147,15 +150,102 @@ def test_split_and_merge_beats(tmp_path: Path) -> None:
     at = max(1, len(text) // 2)
     split = split_beat(job_id, beat["id"], at, work_dir=work)
     assert split["left"]["end_offset"] == split["right"]["start_offset"]
-    assert split["left"]["raw_text"] + split["right"]["raw_text"] == beat["raw_text"]
+    # Halves are trimmed, so only the non-edge text is preserved.
+    assert "".join(split["left"]["raw_text"].split()) + "".join(
+        split["right"]["raw_text"].split()
+    ) == "".join(beat["raw_text"].split())
     after = list_beats(job_id, work_dir=work)
     assert after["beat_count"] == data["beat_count"] + 1
 
     merged = merge_beats(job_id, split["left"]["id"], work_dir=work)
     assert merged["removed_id"] == split["right"]["id"]
-    assert merged["beat"]["raw_text"] == beat["raw_text"]
+    assert merged["beat"]["raw_text"] == beat["raw_text"].strip()
     final = list_beats(job_id, work_dir=work)
     assert final["beat_count"] == data["beat_count"]
+
+
+QUOTED = "Chapter 1\n\n\u201cHello,\u201d she said. \u201cGoodbye.\u201d\n"
+
+
+def test_split_trims_whitespace_and_quotes_from_both_halves(tmp_path: Path) -> None:
+    job_id, work = _seed(tmp_path, QUOTED)
+    beat = list_beats(job_id, work_dir=work)["beats"][0]
+    text = beat["tts_ready_text"] or beat["raw_text"]
+    at = text.index("“Goodbye")
+    split = split_beat(job_id, beat["id"], at, work_dir=work)
+    left, right = split["left"], split["right"]
+    assert left["raw_text"].endswith("she said.")
+    assert right["raw_text"] == "Goodbye."
+    assert right["tts_ready_text"] == "Goodbye."
+    assert not left["tts_ready_text"].endswith((" ", "”"))
+    source = (work / job_id / "source.txt").read_text(encoding="utf-8")
+    assert source[left["start_offset"] : left["end_offset"]] == left["raw_text"]
+    assert source[right["start_offset"] : right["end_offset"]] == right["raw_text"]
+
+    # Beats separated by quotation marks and spaces still merge, joined by a space.
+    merged = merge_beats(job_id, left["id"], work_dir=work)["beat"]
+    assert merged["raw_text"].endswith("Goodbye.") and "\u201cGoodbye." in merged["raw_text"]
+    assert merged["tts_ready_text"].endswith("she said. Goodbye.")
+
+
+def test_split_deletes_a_half_that_is_only_quotes(tmp_path: Path) -> None:
+    job_id, work = _seed(tmp_path, QUOTED)
+    data = list_beats(job_id, work_dir=work)
+    beat = data["beats"][0]
+    text = beat["tts_ready_text"] or beat["raw_text"]
+    split = split_beat(job_id, beat["id"], text.rindex("\u201d"), work_dir=work)
+    assert split["right"] is None and len(split["removed_ids"]) == 1
+    assert split["left"]["raw_text"].endswith("Goodbye.")
+    assert list_beats(job_id, work_dir=work)["beat_count"] == data["beat_count"]
+
+
+def test_trim_beats_deletes_beats_that_become_empty(tmp_path: Path) -> None:
+    from smartnarrator.proof.service import trim_beats
+
+    job_id, work = _seed(tmp_path, QUOTED)
+    beat = list_beats(job_id, work_dir=work)["beats"][0]
+    conn = connect(repos.job_db_path(work, job_id))
+    quote_at = int(beat["end_offset"]) - 2  # the closing quote before the final newline
+    conn.execute(
+        """
+        INSERT INTO audio_beats (
+            id, job_id, chapter_id, chunk_id, beat_order, beat_type, speaker_id,
+            speaker_label, start_offset, end_offset, raw_text, tts_ready_text,
+            delivery_notes, pause_after_ms, status, proof_ok, is_user_locked
+        )
+        SELECT ?, job_id, chapter_id, chunk_id, 1, beat_type, speaker_id, speaker_label,
+               ?, ?, '\u201d', '\u201d', '{}', 0, 'APPROVED', 0, 0
+        FROM audio_beats WHERE id = ?
+        """,
+        (new_id(), quote_at, quote_at + 1, beat["id"]),
+    )
+    conn.commit()
+    conn.close()
+    assert list_beats(job_id, work_dir=work)["beat_count"] == 2
+
+    out = trim_beats(job_id, work_dir=work)
+    assert out["deleted_empty"] == 1
+    assert list_beats(job_id, work_dir=work)["beat_count"] == 1
+
+
+def test_trim_beats_migrates_existing_beats(tmp_path: Path) -> None:
+    from smartnarrator.proof.service import trim_beats
+
+    job_id, work = _seed(tmp_path, QUOTED)
+    before = list_beats(job_id, work_dir=work)["beats"][0]
+    assert before["raw_text"].endswith("\u201d\n")
+
+    preview = trim_beats(job_id, dry_run=True, work_dir=work)
+    assert preview["trimmed"] == 1 and preview["dry_run"] is True
+    assert list_beats(job_id, work_dir=work)["beats"][0]["raw_text"] == before["raw_text"]
+
+    out = trim_beats(job_id, work_dir=work)
+    assert out["trimmed"] == 1 and out["needs_resynth"] == 1
+    after = list_beats(job_id, work_dir=work)["beats"][0]
+    assert after["raw_text"].endswith("Goodbye.")
+    assert after["tts_ready_text"].endswith("Goodbye.")
+    assert after["status"] == BeatStatus.APPROVED  # queued for re-synthesis
+    assert trim_beats(job_id, work_dir=work)["trimmed"] == 0  # idempotent
 
 
 def test_preview_voice_sample_uses_params(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1075,6 +1165,19 @@ def test_redirect_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         server.server_close()
 
 
+def test_normalize_director_output_fills_missing_delivery_fields() -> None:
+    from smartnarrator.proof.director import normalize_director_output
+
+    out = normalize_director_output(
+        {"resolutions": [{"span_id": "s1", "speaker": "jenny", "confidence": 0.9, "evidence": "said Jenny", "pace": "fast"}]}
+    )
+    res = out["resolutions"][0]
+    assert res["pace"] == "fast"
+    assert res["mood"] == "neutral"
+    assert res["intensity"] == "medium" and res["hesitation"] is False
+    assert out["moods"] == []
+
+
 def test_redirect_accepts_object_shaped_resolutions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1103,3 +1206,194 @@ def test_redirect_accepts_object_shaped_resolutions(
     monkeypatch.setattr(proof_director, "HttpLlmClient", Sloppy)
     out = proof_director.redirect_beat(job_id, target, work_dir=work)
     assert out["proposal"]["speaker_entity_key"] == "sylvester"
+
+
+def test_parse_task_progress_tracks_steps_baseline_and_eta(tmp_path: Path) -> None:
+    from smartnarrator.proof.tasks import CliTaskRunner, parse_task_progress
+
+    runner = CliTaskRunner(
+        work_root=tmp_path, config_path="config.yaml", work_dir=str(tmp_path), python="py"
+    )
+    assert runner.build_argv(
+        "director-audit", job_id="J", options={"redo": True, "workers": 4}
+    ) == [
+        "py",
+        "-m",
+        "smartnarrator.cli",
+        "--config",
+        "config.yaml",
+        "director-audit",
+        "J",
+        "--redo",
+        "--workers",
+        "4",
+        "--work-dir",
+        str(tmp_path),
+    ]
+
+    # Resumed audit: 40 of 100 cached, 2 new beats completed in 20s => 10s/beat => 580s left.
+    prog = parse_task_progress(
+        [
+            "$ py -m smartnarrator.cli director-audit J",
+            "[smartnarrator] director-audit — 40/100 beats (40 cached, 60 to run)",
+            "[smartnarrator] director-audit — beat 41/100 (01ABC… · 10.0s/beat)",
+            "[smartnarrator] director-audit — beat 42/100 (01DEF… · 10.0s/beat)",
+        ],
+        started_at="2026-12-22T20:00:00Z",
+        ended_at="2026-12-22T20:00:20Z",
+        status="running",
+    )
+    assert prog["done"] == 42 and prog["total"] == 100 and prog["unit"] == "beats"
+    assert prog["pct"] == 42.0
+    assert prog["eta_s"] == 580
+
+    # Resume chunk pass1/pass2 half-steps + succeeded 100% completion.
+    chunk_prog = parse_task_progress(
+        [
+            "[smartnarrator] Pass 1 done — chunk 2/4 (1500 chars)",
+        ],
+        started_at="2026-12-22T20:00:00Z",
+        ended_at="2026-12-22T20:00:30Z",
+        status="running",
+    )
+    assert (chunk_prog["done"], chunk_prog["total"], chunk_prog["pct"]) == (1, 4, 37.5)
+
+    done_prog = parse_task_progress(
+        ["[smartnarrator] synth — beat 3/3 (01XYZ…)"],
+        started_at="2026-12-22T20:00:00Z",
+        ended_at="2026-12-22T20:00:09Z",
+        status="succeeded",
+    )
+    assert (done_prog["done"], done_prog["pct"], done_prog["eta_s"]) == (3, 100.0, 0)
+
+
+def test_director_audit_lifecycle_and_endpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from smartnarrator.proof import director as proof_director
+
+    job_id, work, _narration, target = _dialogue_job(tmp_path)
+    monkeypatch.setattr(proof_director, "HttpLlmClient", _FakeDirector)
+    monkeypatch.setattr(_FakeDirector, "answer_speaker", "sylvester")
+
+    summary = proof_director.audit_job_director(job_id, workers=1, work_dir=work)
+    assert summary["total_dialogue"] == 1
+    assert summary["audited"] == 1
+    assert summary["speaker_diffs"] == 1
+
+    server, base = _start_server(job_id, work)
+    try:
+        code, audit = _call(base, "/api/director-audit")
+        assert code == 200 and audit["has_audit"] is True
+        assert audit["speaker_diffs"] == 1
+        assert audit["beats"][target]["diffs"]["speaker"]["director_key"] == "sylvester"
+
+        # Dismissing removes the beat from active speaker_diffs / any_diffs counts.
+        code, after_dismiss = _call(
+            base, "/api/director-audit/dismiss", {"beat_id": target, "dismissed": True}
+        )
+        assert code == 200 and after_dismiss["speaker_diffs"] == 0 and after_dismiss["dismissed"] == 1
+
+        # Undismiss, then patch the beat's speaker + mood + delivery to match: live diff clears!
+        _call(base, "/api/director-audit/dismiss", {"beat_id": target, "dismissed": False})
+        prop = audit["beats"][target]["proposal"]
+        code, _ = _call(
+            base,
+            f"/api/beats/{target}/patch",
+            {
+                "speaker_entity_key": prop["speaker_entity_key"],
+                "tenor_mood_tone": prop["tenor_mood_tone"],
+                "delivery_notes": prop["delivery_notes"],
+            },
+        )
+        assert code == 200
+        code, refreshed = _call(base, "/api/director-audit")
+        assert code == 200
+        assert refreshed["speaker_diffs"] == 0
+        assert refreshed["any_diffs"] == 0
+        assert refreshed["beats"][target]["diffs"] == {}
+        assert refreshed["beats"][target]["reasons_missing"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Bulk apply → undo → reviewed marks, and a re-run keeps those decisions.
+    applied = proof_director.apply_director_audit(job_id, fields=["speaker"], work_dir=work)
+    assert applied["applied_now"] == 0  # the beat was already patched to match above
+    patch_beat(job_id, target, speaker_entity_key="jenny", work_dir=work)
+    applied = proof_director.apply_director_audit(job_id, fields=["speaker"], work_dir=work)
+    assert applied["applied_now"] == 1 and applied["speaker_diffs"] == 0
+    assert applied["beats"][target]["applied"]["previous"]["speaker_entity_key"] == "jenny"
+    undone = proof_director.revert_director_apply(job_id, target, work_dir=work)
+    assert undone["beats"][target]["current"]["speaker_entity_key"] == "jenny"
+    assert undone["beats"][target]["dismissed"] is True and not undone["beats"][target]["applied"]
+    reviewed = proof_director.set_director_reviewed(job_id, [target], True, work_dir=work)
+    assert reviewed["reviewed_ids"] == [target] and reviewed["reviewed"] == 1
+    proof_director.audit_job_director(job_id, workers=1, redo=False, work_dir=work)
+    after = proof_director.get_director_audit(job_id, work_dir=work)
+    assert after["reviewed_ids"] == [target] and after["beats"][target]["dismissed"] is True
+
+    # Entries from older audits without spans/evidence are re-run on resume.
+    import json
+
+    audit_path = work / job_id / proof_director.AUDIT_FILENAME
+    doc = json.loads(audit_path.read_text(encoding="utf-8"))
+    doc["beats"][target].pop("spans", None)
+    audit_path.write_text(json.dumps(doc), encoding="utf-8")
+    assert proof_director.get_director_audit(job_id, work_dir=work)["beats"][target]["reasons_missing"] is True
+    proof_director.audit_job_director(job_id, workers=1, work_dir=work)
+    redone = json.loads(audit_path.read_text(encoding="utf-8"))["beats"][target]
+    assert isinstance(redone.get("spans"), list) and redone["spans"]
+
+
+
+TEN = "Alpha beta gamma delta epsilon zeta eta theta iota kappa."
+LONG = "Chapter 1\n\n" + " ".join([TEN] * 4) + " The year 42 was long ago, said the old woman sitting there.\n"
+
+
+def test_split_long_beats_splits_by_sentence_and_moves_edits(tmp_path: Path) -> None:
+    from smartnarrator.proof.service import split_long_beats
+
+    job_id, work = _seed(tmp_path, LONG)
+    beat = list_beats(job_id, work_dir=work)["beats"][0]
+    raw = beat["raw_text"]
+    at = raw.index("42")
+    conn = connect(repos.job_db_path(work, job_id))
+    conn.execute(
+        """
+        INSERT INTO normalization_edits (
+            id, beat_id, edit_order, kind, span_start, span_end, original, replacement,
+            confidence, source, is_user_locked
+        ) VALUES (?, ?, 0, 'number', ?, ?, '42', 'forty-two', 1.0, 'rule', 0)
+        """,
+        (new_id(), beat["id"], at, at + 2),
+    )
+    tts = (raw[:at] + "forty-two" + raw[at + 2 :]).strip()
+    conn.execute("UPDATE audio_beats SET tts_ready_text = ?, pause_after_ms = 300 WHERE id = ?",
+                 (tts, beat["id"]))
+    conn.commit()
+    conn.close()
+
+    preview = split_long_beats(job_id, dry_run=True, work_dir=work)
+    assert preview["split"] == 1 and list_beats(job_id, work_dir=work)["beat_count"] == 1
+
+    out = split_long_beats(job_id, work_dir=work)
+    assert out["split"] == 1 and out["new_beats"] >= 2
+    beats = list_beats(job_id, work_dir=work)["beats"]
+    assert beats[0]["id"] == beat["id"]
+    source = (work / job_id / "source.txt").read_text(encoding="utf-8")
+    for b in beats:
+        assert source[b["start_offset"] : b["end_offset"]] == b["raw_text"]
+        assert b["status"] == BeatStatus.APPROVED
+        assert b["speaker"] == beats[0]["speaker"]
+    assert [b["pause_after_ms"] for b in beats][-1] == 300
+    assert all(b["pause_after_ms"] == 0 for b in beats[:-1])
+    last = beats[-1]
+    assert "forty-two" in last["tts_ready_text"] and "42" in last["raw_text"]
+    assert all("forty-two" not in b["tts_ready_text"] for b in beats[:-1])
+    conn = connect(repos.job_db_path(work, job_id))
+    edit = conn.execute("SELECT * FROM normalization_edits").fetchone()
+    conn.close()
+    assert edit["beat_id"] == last["id"]
+    assert last["raw_text"][edit["span_start"] : edit["span_end"]] == "42"
+    assert split_long_beats(job_id, work_dir=work)["split"] == 0  # idempotent
