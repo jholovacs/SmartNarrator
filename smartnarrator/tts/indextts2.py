@@ -14,6 +14,7 @@ import httpx
 from smartnarrator.tts.base import SynthRequest, SynthResult
 from smartnarrator.tts.emotion import build_emotion_controls, resolve_reference_clip
 from smartnarrator.tts.stub import read_wav_duration_ms
+from smartnarrator.tts.transfer import decode_to_file, encode_file, use_upload
 
 
 class IndexTTS2Error(RuntimeError):
@@ -28,7 +29,9 @@ class IndexTTS2Synthesizer:
     Real-voice synthesizer via IndexTTS-2 or IndexTTS-2.5.
 
     Modes:
-    - HTTP (preferred): POST to a local IndexTTS server (`endpoint`).
+    - HTTP (preferred): POST to an IndexTTS server (`endpoint`). With `transfer`
+      upload (the default for non-localhost endpoints) the reference clips and the
+      result travel as WAV bytes, so the server can be another machine.
     - Local: import `indextts.infer_v2` / `infer_v2_5` when `model_dir` is set
       and the package is importable in this process (usually a separate venv).
     """
@@ -48,6 +51,7 @@ class IndexTTS2Synthesizer:
         timeout_s: float = 300.0,
         infer_fn: InferFn | None = None,
         resample_output: bool = True,
+        transfer: str = "auto",
     ) -> None:
         self.endpoint = (endpoint or "").rstrip("/") or None
         self.model_dir = Path(model_dir) if model_dir else None
@@ -59,6 +63,7 @@ class IndexTTS2Synthesizer:
         self.timeout_s = timeout_s
         self._infer_fn = infer_fn
         self.resample_output = resample_output
+        self.transfer = transfer
         self._local_tts: Any | None = None
 
     def synthesize(self, request: SynthRequest, dest: Path) -> SynthResult:
@@ -140,12 +145,27 @@ class IndexTTS2Synthesizer:
             sample_rate=actual_rate,
         )
 
+    def _upload_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Swap local paths for WAV bytes; the server returns the result inline."""
+        body = {k: v for k, v in payload.items() if k not in ("spk_audio_prompt", "output_path")}
+        spk = Path(payload["spk_audio_prompt"])
+        body["spk_audio_b64"] = encode_file(spk)
+        body["spk_audio_name"] = spk.name
+        emo = payload.get("emo_audio_prompt")
+        if emo:
+            body.pop("emo_audio_prompt", None)
+            body["emo_audio_b64"] = encode_file(emo)
+        body["return_audio"] = True
+        return body
+
     def _synthesize_http(self, payload: dict[str, Any]) -> None:
         assert self.endpoint is not None
         url = f"{self.endpoint}/tts"
+        upload = use_upload(self.endpoint, self.transfer)
+        body = self._upload_payload(payload) if upload else payload
         try:
             with httpx.Client(timeout=self.timeout_s) as client:
-                resp = client.post(url, json=payload)
+                resp = client.post(url, json=body)
         except httpx.HTTPError as exc:
             raise IndexTTS2Error(f"IndexTTS HTTP error: {exc}") from exc
         if resp.status_code != 200:
@@ -158,6 +178,15 @@ class IndexTTS2Synthesizer:
             raise IndexTTS2Error(f"IndexTTS bad JSON: {resp.text[:400]}") from exc
         if not data.get("ok", True):
             raise IndexTTS2Error(data.get("error") or "IndexTTS returned ok=false")
+        if upload:
+            audio = data.get("audio_b64")
+            if not audio:
+                raise IndexTTS2Error(
+                    "IndexTTS server returned no audio_b64; update it "
+                    "(git pull on the server machine) or set tts.transfer: path"
+                )
+            decode_to_file(audio, payload["output_path"])
+            return
         out = data.get("output_path")
         expected = payload["output_path"]
         if out and Path(out).resolve() != Path(expected).resolve():

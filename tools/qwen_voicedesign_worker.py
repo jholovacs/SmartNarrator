@@ -44,9 +44,11 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _attn_impl(requested: str) -> str:
+def _attn_impl(requested: str, device: str = "cuda") -> str:
     if requested != "auto":
         return requested
+    if not device.startswith("cuda"):
+        return "sdpa"
     try:
         import flash_attn  # noqa: F401
 
@@ -55,18 +57,42 @@ def _attn_impl(requested: str) -> str:
         return "sdpa"
 
 
+def resolve_device(requested: str) -> str:
+    """auto -> cuda:0, else Apple Silicon mps, else cpu; explicit devices fall back the same way."""
+    import torch
+
+    req = (requested or "auto").strip().lower()
+    mps_ok = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    if req == "auto":
+        if torch.cuda.is_available():
+            return "cuda:0"
+        return "mps" if mps_ok else "cpu"
+    if req.startswith("cuda") and not torch.cuda.is_available():
+        _log("CUDA not available; falling back")
+        return "mps" if mps_ok else "cpu"
+    if req == "mps" and not mps_ok:
+        _log("MPS not available; falling back to CPU (slow)")
+        return "cpu"
+    return req
+
+
+def resolve_dtype(device: str, dtype_name: str) -> str:
+    """bfloat16 on CUDA; float32 on mps/cpu (half precision is unreliable there)."""
+    if dtype_name != "auto":
+        return dtype_name
+    return "bfloat16" if device.startswith("cuda") else "float32"
+
+
 def load_model(model_id: str, device: str, dtype_name: str, attn: str):
     import torch
     from qwen_tts import Qwen3TTSModel
 
+    device = resolve_device(device)
+    dtype_name = resolve_dtype(device, dtype_name)
     dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[
         dtype_name
     ]
-    if device.startswith("cuda") and not torch.cuda.is_available():
-        _log("CUDA not available; falling back to CPU (slow)")
-        device = "cpu"
-        dtype = torch.float32
-    impl = _attn_impl(attn)
+    impl = _attn_impl(attn, device)
     _log(f"loading {model_id} on {device} ({dtype_name}, attn={impl})…")
     t0 = time.monotonic()
     try:
@@ -84,13 +110,28 @@ def load_model(model_id: str, device: str, dtype_name: str, attn: str):
     return model
 
 
+def render_job(model, job: dict, out: Path, sf) -> int:
+    """Render one take to `out`; returns the sample rate."""
+    _seed_everything(int(job["seed"]))
+    wavs, sr = model.generate_voice_design(
+        text=job["text"],
+        language=job.get("language") or "English",
+        instruct=job["instruct"],
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out), wavs[0], sr)
+    return int(sr)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--jobs", type=Path, required=True)
     ap.add_argument("--results", type=Path, required=True)
     ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    ap.add_argument("--device", default="auto", help="auto | cuda:0 | mps | cpu")
+    ap.add_argument(
+        "--dtype", default="auto", choices=["auto", "bfloat16", "float16", "float32"]
+    )
     ap.add_argument(
         "--attn", default="auto", choices=["auto", "flash_attention_2", "sdpa", "eager"]
     )
@@ -115,14 +156,7 @@ def main() -> int:
         out = Path(job["out_path"])
         _log(f"[{n}/{len(jobs)}] {job.get('slot_slug')} take {job.get('take')} seed {job['seed']}")
         try:
-            _seed_everything(int(job["seed"]))
-            wavs, sr = model.generate_voice_design(
-                text=job["text"],
-                language=job.get("language") or "English",
-                instruct=job["instruct"],
-            )
-            out.parent.mkdir(parents=True, exist_ok=True)
-            sf.write(str(out), wavs[0], sr)
+            sr = render_job(model, job, out, sf)
             results.append({"out_path": str(out), "ok": True, "sample_rate": int(sr)})
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -199,7 +200,10 @@ def list_cast(job_id: str, **kwargs: Any) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT c.id, c.entity_key, c.canonical_name, c.gender, c.vocal_traits,
-                   c.is_narrator, vp.id AS voice_profile_id, vp.name AS voice_name,
+                   c.is_narrator, c.speaks_audible_dialogue,
+                   (SELECT COUNT(*) FROM audio_beats b
+                     WHERE b.job_id = c.job_id AND b.speaker_id = c.id) AS beat_count,
+                   vp.id AS voice_profile_id, vp.name AS voice_name,
                    vp.version AS voice_version, vp.reference_audio_path,
                    vp.engine AS voice_engine, vp.speed, vp.pitch,
                    vp.emotion_baseline, vp.engine_params,
@@ -236,10 +240,25 @@ def list_cast(job_id: str, **kwargs: Any) -> list[dict[str, Any]]:
                 search_roots=search_roots,
             )
             merged_bank = {**discovered_bank, **explicit_bank}
-            casting = _casting_summary(
-                search_roots, r["entity_key"], r["canonical_name"], is_narrator
-            )
             ref = r["reference_audio_path"]
+            beat_count = int(r["beat_count"] or 0)
+            casting = _casting_summary(
+                search_roots,
+                r["entity_key"],
+                r["canonical_name"],
+                is_narrator,
+                primary_ref=ref,
+            )
+            slot = _slot_info(
+                r["entity_key"],
+                r["canonical_name"],
+                is_narrator,
+                casting=casting,
+                primary_ref=ref,
+                discovered_bank=discovered_bank,
+                is_slot=is_narrator or beat_count > 0 or bool(r["speaks_audible_dialogue"]),
+                beat_count=beat_count,
+            )
             speed = (
                 float(r["speed_override"])
                 if r["speed_override"] is not None
@@ -273,6 +292,8 @@ def list_cast(job_id: str, **kwargs: Any) -> list[dict[str, Any]]:
                     "emotion_baseline": r["emotion_baseline"] or "calm",
                     "engine_params": engine_params,
                     "casting": casting,
+                    "slot": slot,
+                    "beat_count": beat_count,
                 }
             )
         return out
@@ -280,11 +301,69 @@ def list_cast(job_id: str, **kwargs: Any) -> list[dict[str, Any]]:
         conn.close()
 
 
+_DIGESTS: dict[tuple[str, int, int], str] = {}
+
+
+def _file_digest(path: Path | str | None) -> str | None:
+    """Content hash of a clip (memoized on path/size/mtime) to spot identical takes."""
+    if not path:
+        return None
+    try:
+        p = Path(path)
+        st = p.stat()
+    except OSError:
+        return None
+    key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    if key not in _DIGESTS:
+        try:
+            _DIGESTS[key] = hashlib.sha1(p.read_bytes()).hexdigest()
+        except OSError:
+            return None
+    return _DIGESTS[key]
+
+
+def _posix(path: Path | str) -> str:
+    try:
+        return str(Path(path).resolve()).replace("\\", "/")
+    except OSError:
+        return str(path).replace("\\", "/")
+
+
+def _evidence_lines(value: Any, limit: int = 8) -> list[str]:
+    out: list[str] = []
+    for item in value or []:
+        text = item.get("text") if isinstance(item, dict) else item
+        text = str(text or "").strip()
+        if text:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+_SPEC_FIELDS = (
+    "age_gender",
+    "pitch_timbre",
+    "accent_diction",
+    "pace_cadence",
+    "emotional_baseline",
+    "voice_design_prompt",
+    "sample_line",
+    "rationale",
+)
+EDITABLE_SPEC_FIELDS = ("voice_design_prompt", "sample_line", "emotional_baseline")
+
+
 def _casting_summary(
-    search_roots: list[Path], entity_key: str, canonical_name: str, is_narrator: bool
+    search_roots: list[Path],
+    entity_key: str,
+    canonical_name: str,
+    is_narrator: bool,
+    *,
+    primary_ref: str | None = None,
 ) -> dict[str, Any] | None:
-    """VoiceDesign casting prompt + candidate takes from `voices/<slot>/casting.json`."""
-    from smartnarrator.voices.casting import find_casting_doc, is_casting_locked
+    """Casting spec, validation, evidence and VoiceDesign takes from `voices/<slot>/casting.json`."""
+    from smartnarrator.voices.casting import find_casting_doc, is_casting_locked, validate_spec
 
     found = find_casting_doc(
         search_roots, entity_key, canonical_name, is_narrator=is_narrator
@@ -294,25 +373,275 @@ def _casting_summary(
     path, doc = found
     spec = doc.get("spec") if isinstance(doc.get("spec"), dict) else {}
     forge = doc.get("forge") if isinstance(doc.get("forge"), dict) else {}
-    takes = [
-        {
-            "take": t.get("take"),
-            "path": t.get("path"),
-            "duration_ms": t.get("duration_ms"),
-            "seed": t.get("seed"),
-            "warning": t.get("warning"),
-        }
-        for t in forge.get("takes") or []
-        if isinstance(t, dict) and t.get("ok") and t.get("path") and Path(t["path"]).is_file()
-    ]
+    payload = doc.get("payload") if isinstance(doc.get("payload"), dict) else {}
+    slot_type = str(doc.get("slot_type") or ("narration" if is_narrator else "dialogue"))
+    validation: dict[str, list[str]] = {"errors": [], "warnings": []}
+    if spec:
+        check = validate_spec(spec, slot_type=slot_type)
+        validation = {"errors": list(check.errors), "warnings": list(check.warnings)}
+
+    neutral = path.parent / "neutral.wav"
+    neutral_digest = _file_digest(neutral) if neutral.is_file() else None
+    primary_posix = _posix(primary_ref).casefold() if primary_ref else ""
+    primary_is_neutral = bool(neutral_digest) and primary_posix == _posix(neutral).casefold()
+    takes = []
+    for t in forge.get("takes") or []:
+        if not isinstance(t, dict):
+            continue
+        tpath = t.get("path")
+        exists = bool(tpath) and Path(tpath).is_file()
+        if t.get("ok") and not exists:
+            continue  # take file was cleaned up since
+        is_current = bool(exists) and (
+            _posix(tpath).casefold() == primary_posix
+            or (primary_is_neutral and _file_digest(tpath) == neutral_digest)
+        )
+        takes.append(
+            {
+                "take": t.get("take"),
+                "path": _posix(tpath) if tpath else None,
+                "ok": bool(t.get("ok")) and exists,
+                "duration_ms": t.get("duration_ms"),
+                "seed": t.get("seed"),
+                "warning": t.get("warning"),
+                "error": t.get("error"),
+                "is_current": is_current,
+            }
+        )
     return {
         "slot_slug": doc.get("slot_slug") or path.parent.name,
-        "casting_path": str(path.resolve()).replace("\\", "/"),
+        "slot_type": slot_type,
+        "casting_path": _posix(path),
         "locked": is_casting_locked(doc),
+        "compiled_at": doc.get("compiled_at"),
+        "edited_at": doc.get("edited_at"),
+        "model": doc.get("model"),
+        "spec": {k: spec.get(k) for k in _SPEC_FIELDS if spec.get(k) is not None},
         "voice_design_prompt": spec.get("voice_design_prompt"),
         "sample_line": spec.get("sample_line"),
+        "validation": validation,
+        "evidence": {
+            "sample_dialogue_lines": _evidence_lines(payload.get("sample_dialogue_lines")),
+            "narration_mentions": _evidence_lines(payload.get("narration_mentions")),
+            "top_speech_verbs": [str(v) for v in payload.get("top_speech_verbs") or []][:10],
+        },
         "takes": takes,
         "generated_at": forge.get("generated_at"),
+        "forge_model": forge.get("model"),
+        "chosen": doc.get("chosen") if isinstance(doc.get("chosen"), dict) else None,
+    }
+
+
+def _slot_info(
+    entity_key: str,
+    canonical_name: str,
+    is_narrator: bool,
+    *,
+    casting: dict[str, Any] | None,
+    primary_ref: str | None,
+    discovered_bank: dict[str, str],
+    is_slot: bool,
+    beat_count: int,
+) -> dict[str, Any]:
+    """Where a cast slot is in the casting workflow (spec -> takes -> chosen voice)."""
+    from smartnarrator.tts.emotion import canonical_slot_slug
+
+    slug = (casting or {}).get("slot_slug") or canonical_slot_slug(
+        entity_key, canonical_name, is_narrator=is_narrator
+    )
+    folder = (
+        Path(casting["casting_path"]).parent if casting else (Path("voices") / slug)
+    )
+    neutral = folder / "neutral.wav"
+    in_slot = False
+    if primary_ref:
+        try:
+            Path(primary_ref).resolve().relative_to(folder.resolve())
+            in_slot = True
+        except (ValueError, OSError):
+            in_slot = False
+    takes_ok = [t for t in (casting or {}).get("takes") or [] if t.get("ok")]
+    if in_slot:
+        stage = "voice_chosen"
+    elif takes_ok:
+        stage = "takes_ready"
+    elif casting and casting.get("spec"):
+        stage = "spec_ready"
+    else:
+        stage = "needs_spec"
+    return {
+        "slug": slug,
+        "slot_type": "narration" if is_narrator else "dialogue",
+        "dir": _posix(folder),
+        "neutral_path": _posix(neutral) if neutral.is_file() else None,
+        "primary_in_slot": in_slot,
+        "primary_label": Path(primary_ref).name if primary_ref else None,
+        "mood_clips": sorted(m for m in discovered_bank if m != "neutral"),
+        "is_slot": is_slot,
+        "beat_count": beat_count,
+        "stage": stage,
+        "locked": bool(casting and casting.get("locked")),
+    }
+
+
+def _casting_target(job_id: str, entity_key: str, **kwargs: Any) -> tuple[Any, Path, dict[str, Any] | None]:
+    """(CastSlot, casting.json path, current doc) for one cast slot of a job."""
+    from smartnarrator.voices.casting import (
+        CastingError,
+        casting_path,
+        find_casting_doc,
+        list_cast_slots,
+    )
+
+    cfg, root, conn, _logger = _open_job(job_id, **kwargs)
+    try:
+        slots = list_cast_slots(conn, job_id)
+        search_roots = _voice_search_roots(cfg, root, job_id)
+    finally:
+        conn.close()
+    key = (entity_key or "").strip().casefold()
+    slot = next(
+        (s for s in slots if s.entity_key.casefold() == key or s.slot_slug.casefold() == key),
+        None,
+    )
+    if slot is None:
+        raise ProofError(f"no cast slot for {entity_key!r}")
+    try:
+        found = find_casting_doc(
+            search_roots, slot.entity_key, slot.canonical_name, is_narrator=slot.is_narrator
+        )
+    except CastingError as exc:
+        raise ProofError(str(exc)) from exc
+    if found is not None:
+        return slot, found[0], found[1]
+    return slot, casting_path(Path("voices"), slot.slot_slug), None
+
+
+def update_casting_spec(
+    job_id: str, entity_key: str, fields: dict[str, Any], **kwargs: Any
+) -> dict[str, Any]:
+    """Hand-edit the VoiceDesign prompt / sample line / baseline; must pass validation."""
+    from smartnarrator.voices.casting import is_casting_locked, save_casting, validate_spec
+
+    slot, path, doc = _casting_target(job_id, entity_key, **kwargs)
+    if doc is None or not isinstance(doc.get("spec"), dict):
+        raise ProofError("no casting spec yet - compile one first")
+    if is_casting_locked(doc):
+        raise ProofError("casting is locked - unlock it to edit the spec")
+    spec = dict(doc["spec"])
+    changed = False
+    for key in EDITABLE_SPEC_FIELDS:
+        if key in fields and fields[key] is not None:
+            value = " ".join(str(fields[key]).split())
+            if not value:
+                raise ProofError(f"{key} must not be empty")
+            if spec.get(key) != value:
+                spec[key] = value
+                changed = True
+    check = validate_spec(spec, slot_type=slot.slot_type)
+    if check.errors:
+        raise ProofError("spec not saved: " + "; ".join(check.errors))
+    if changed:
+        doc["spec"] = spec
+        doc["validation"] = {"errors": [], "warnings": list(check.warnings)}
+        doc["edited_at"] = utc_now()
+        save_casting(path, doc)
+    return {"slot_slug": slot.slot_slug, "changed": changed, "warnings": list(check.warnings)}
+
+
+def set_casting_lock(job_id: str, entity_key: str, locked: bool, **kwargs: Any) -> dict[str, Any]:
+    """Lock = `cast-voices` never recompiles, re-renders or promotes this slot."""
+    from smartnarrator.voices.casting import CASTING_FORMAT, CASTING_VERSION, save_casting
+
+    slot, path, doc = _casting_target(job_id, entity_key, **kwargs)
+    if doc is None:
+        doc = {
+            "format": CASTING_FORMAT,
+            "version": CASTING_VERSION,
+            "job_id": job_id,
+            "entity_key": slot.entity_key,
+            "canonical_name": slot.canonical_name,
+            "slot_type": slot.slot_type,
+            "slot_slug": slot.slot_slug,
+        }
+    doc["is_user_locked"] = bool(locked)
+    doc.pop("locked", None)
+    save_casting(path, doc)
+    return {"slot_slug": slot.slot_slug, "locked": bool(locked)}
+
+
+def choose_casting_take(
+    job_id: str, entity_key: str, take_path: str, **kwargs: Any
+) -> dict[str, Any]:
+    """
+    Make one VoiceDesign take the slot's voice: copy it to `voices/<slot>/neutral.wav`
+    (the previous neutral is kept under `candidates/`) and assign it as the primary clip.
+    """
+    import shutil
+
+    from smartnarrator.voices.casting import is_casting_locked, save_casting
+
+    slot, path, doc = _casting_target(job_id, entity_key, **kwargs)
+    if is_casting_locked(doc):
+        raise ProofError("casting is locked - unlock it to change the voice")
+    folder = path.parent.resolve()
+    cand_dir = folder / "candidates"
+    try:
+        src = Path(take_path).resolve()
+        src.relative_to(cand_dir)
+    except (ValueError, OSError) as exc:
+        raise ProofError("take must be a clip under this slot's candidates/ folder") from exc
+    if src.suffix.lower() != ".wav" or not src.is_file():
+        raise ProofError(f"take not found: {take_path}")
+
+    neutral = folder / "neutral.wav"
+    replaced = None
+    if neutral.is_file() and _file_digest(neutral) != _file_digest(src):
+        stamp = utc_now().replace(":", "").replace("-", "")
+        backup = cand_dir / f"neutral_prev_{stamp}.wav"
+        shutil.copyfile(neutral, backup)
+        replaced = _posix(backup)
+    contents_changed = not neutral.is_file() or _file_digest(neutral) != _file_digest(src)
+    if contents_changed:
+        tmp = neutral.with_suffix(".wav.partial")
+        shutil.copyfile(src, tmp)
+        tmp.replace(neutral)
+
+    result = set_character_voice(
+        job_id,
+        slot.entity_key,
+        reference_audio_path=str(neutral),
+        **kwargs,
+    )
+    if contents_changed:
+        # Same neutral.wav path with new audio: bump the profile so cached beats go stale.
+        _cfg, _root, conn, _logger = _open_job(job_id, **kwargs)
+        try:
+            conn.execute(
+                """
+                UPDATE voice_profiles SET version = version + 1
+                WHERE id = (SELECT voice_profile_id FROM voice_assignments
+                            WHERE job_id = ? AND character_id = ?)
+                """,
+                (job_id, slot.character_id),
+            )
+        finally:
+            conn.close()
+
+    take_no = None
+    if doc is not None:
+        for t in (doc.get("forge") or {}).get("takes") or []:
+            if isinstance(t, dict) and t.get("path") and _posix(t["path"]).casefold() == _posix(src).casefold():
+                take_no = t.get("take")
+        doc["chosen"] = {"take": take_no, "path": _posix(src), "chosen_at": utc_now()}
+        save_casting(path, doc)
+    return {
+        "slot_slug": slot.slot_slug,
+        "neutral_path": _posix(neutral),
+        "take": take_no,
+        "previous_neutral": replaced,
+        "audio_changed": contents_changed,
+        "voice": result,
     }
 
 
@@ -481,9 +810,33 @@ def list_voice_library(job_id: str, **kwargs: Any) -> dict[str, Any]:
             "banks": discover_voice_banks(search_roots),
             "mood_buckets": list(CANONICAL_MOOD_BUCKETS),
             "cast": list_cast(job_id, **kwargs),
+            "engines": engine_placement(cfg),
         }
     finally:
         conn.close()
+
+
+def engine_placement(cfg: AppConfig) -> dict[str, Any]:
+    """Where speech synthesis and VoiceDesign run, for the Voices tab."""
+    from smartnarrator.tts.paths import DEFAULT_ENDPOINT
+    from smartnarrator.tts.transfer import is_local_endpoint, use_upload
+
+    tts_endpoint = None
+    if (cfg.tts.engine or "stub").casefold() != "stub":
+        tts_endpoint = cfg.tts.endpoint or (None if cfg.tts.model_dir else DEFAULT_ENDPOINT)
+    vd = cfg.voicedesign.endpoint
+    return {
+        "tts": {
+            "engine": cfg.tts.engine,
+            "endpoint": tts_endpoint,
+            "remote": bool(tts_endpoint) and not is_local_endpoint(tts_endpoint),
+            "upload": bool(tts_endpoint) and use_upload(tts_endpoint, cfg.tts.transfer),
+        },
+        "voicedesign": {
+            "endpoint": vd,
+            "remote": bool(vd) and not is_local_endpoint(vd),
+        },
+    }
 
 
 def _persist_voices_yaml(

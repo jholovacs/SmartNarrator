@@ -89,3 +89,26 @@ def test_set_value_is_section_aware() -> None:
     out = helper.set_value(out, "pipeline", "director_model", None)
     assert yaml.safe_load(out)["pipeline"] == {"director_model": None}
     assert helper.get_value(out, "casting", "model_name") == "c"
+
+
+def test_plan_config_tts_endpoints() -> None:
+    plan = helper.plan_config(
+        "",
+        _args(
+            tts_endpoint="http://mac-studio.local:9880/",
+            tts_transfer="upload",
+            voicedesign_endpoint="http://mac-studio.local:9881",
+        ),
+    )
+    assert plan[("tts", "endpoint")] == "http://mac-studio.local:9880"
+    assert plan[("tts", "transfer")] == "upload"
+    assert plan[("voicedesign", "endpoint")] == "http://mac-studio.local:9881"
+    assert helper.plan_config("", _args(voicedesign_endpoint="local"))[("voicedesign", "endpoint")] is None
+    assert ("tts", "endpoint") not in helper.plan_config("", _args())
+    with pytest.raises(SystemExit):
+        helper.plan_config("", _args(tts_transfer="ftp"))
+
+
+def test_set_value_adds_missing_voicedesign_section() -> None:
+    text = helper.set_value("tts:\n  engine: indextts2\n", "voicedesign", "endpoint", "http://m:9881")
+    assert yaml.safe_load(text)["voicedesign"]["endpoint"] == "http://m:9881"

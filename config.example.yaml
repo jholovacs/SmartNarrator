@@ -46,7 +46,12 @@ tts:
   # stub | indextts2
   engine: indextts2
   # uv run smartnarrator indextts-setup && uv run smartnarrator indextts-serve
+  # Another machine works too (e.g. a Mac Studio running `make serve-tts SERVE_HOST=0.0.0.0`):
+  #   endpoint: "http://mac-studio.local:9880"
   endpoint: "http://127.0.0.1:9880"
+  # auto: send/receive WAV bytes when the endpoint is not localhost, else share file paths.
+  # upload: always send bytes. path: always share paths (needs the same paths on both machines).
+  transfer: auto
   sample_rate: 48000
   model_dir: null
   cfg_path: null
@@ -89,3 +94,12 @@ casting:
 
 paths:
   work_dir: work
+
+voicedesign:
+  # Qwen3-TTS VoiceDesign renders the candidate takes for `cast-voices`.
+  # null = run it on this machine (make setup-qwen-tts). Set a URL to use a
+  # `make serve-voicedesign SERVE_HOST=0.0.0.0` server elsewhere, e.g. a Mac Studio:
+  #   endpoint: "http://mac-studio.local:9881"
+  endpoint: null
+  device: auto        # local worker only: auto | cuda:0 | mps | cpu
+  timeout_s: 1800

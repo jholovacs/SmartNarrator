@@ -40,9 +40,9 @@ def uv_sync(*, extras: bool) -> None:
     if not uv:
         raise SystemExit("uv not found on PATH — install uv first")
     cmd = [uv, "sync"]
-    # DeepSpeed is painful on Windows; use webui extra only.
+    # DeepSpeed only builds on Linux/CUDA; Windows and macOS get the webui extra only.
     if extras:
-        if sys.platform.startswith("win"):
+        if not sys.platform.startswith("linux"):
             cmd += ["--extra", "webui"]
         else:
             cmd.append("--all-extras")

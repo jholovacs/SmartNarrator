@@ -247,6 +247,39 @@ def _cmd_qwen_tts_setup(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def _cmd_voicedesign_serve(args: argparse.Namespace) -> int:
+    import os
+    import shutil
+    import subprocess
+
+    from smartnarrator.voices.forge import VENDOR_QWEN_TTS, is_qwen_tts_installed
+
+    if not is_qwen_tts_installed():
+        print(
+            f"qwen-tts venv not found at {VENDOR_QWEN_TTS}. "
+            "Run: uv run smartnarrator qwen-tts-setup --download-model",
+            file=sys.stderr,
+        )
+        return 1
+    uv = shutil.which("uv")
+    if not uv:
+        print("uv not found on PATH", file=sys.stderr)
+        return 1
+    server = Path(__file__).resolve().parent.parent / "tools" / "qwen_voicedesign_server.py"
+    cmd = [
+        uv, "run", "python", str(server),
+        "--host", args.host, "--port", str(args.port), "--device", args.device,
+    ]
+    print(
+        f"[smartnarrator] starting VoiceDesign server via vendor venv (http://{args.host}:{args.port})…",
+        file=sys.stderr,
+        flush=True,
+    )
+    env = os.environ.copy()
+    env.pop("VIRTUAL_ENV", None)
+    return subprocess.call(cmd, cwd=str(VENDOR_QWEN_TTS.resolve()), env=env)
+
+
 def _cmd_proof(args: argparse.Namespace) -> int:
     from smartnarrator.proof.server import serve_proof
 
@@ -318,6 +351,8 @@ def _cmd_indextts_serve(args: argparse.Namespace) -> int:
         "--version",
         args.version,
     ]
+    if args.allow_paths:
+        cmd.append("--allow-paths")
     print(
         f"[smartnarrator] starting IndexTTS server via vendor venv "
         f"(http://{args.host}:{args.port})…",
@@ -733,7 +768,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override IndexTTS root (default: vendor/index-tts)",
     )
+    serve_p.add_argument(
+        "--allow-paths",
+        action="store_true",
+        help="Accept file paths from clients when bound to a network address "
+        "(only with a filesystem shared between trusted machines)",
+    )
     serve_p.set_defaults(func=_cmd_indextts_serve)
+
+    vserve_p = sub.add_parser(
+        "voicedesign-serve",
+        help="Serve Qwen3-TTS VoiceDesign over HTTP so cast-voices can render takes on this machine",
+    )
+    vserve_p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to accept LAN clients")
+    vserve_p.add_argument("--port", type=int, default=9881)
+    vserve_p.add_argument("--device", default="auto", help="auto | cuda:0 | mps | cpu")
+    vserve_p.set_defaults(func=_cmd_voicedesign_serve)
 
     return parser
 

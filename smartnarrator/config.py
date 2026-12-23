@@ -76,6 +76,9 @@ class NormalizeConfig:
     )
 
 
+TRANSFER_MODES = ("auto", "path", "upload")
+
+
 @dataclass(frozen=True)
 class TtsConfig:
     engine: str = "stub"  # stub | indextts2
@@ -87,6 +90,23 @@ class TtsConfig:
     use_fp16: bool = True
     use_bf16: bool = True
     timeout_s: float = 300.0
+    # How audio reaches the server: path (shared filesystem), upload (send/receive
+    # WAV bytes; works across machines), or auto (upload unless endpoint is localhost).
+    transfer: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.transfer not in TRANSFER_MODES:
+            raise ValueError(f"tts.transfer must be one of {', '.join(TRANSFER_MODES)}")
+
+
+@dataclass(frozen=True)
+class VoiceDesignConfig:
+    """Qwen3-TTS VoiceDesign (cast-voices takes): local subprocess or a remote server."""
+
+    # null = run the worker locally from vendor/qwen-tts; else e.g. http://mac-studio:9881
+    endpoint: str | None = None
+    device: str = "auto"  # auto | cuda:0 | mps | cpu (local worker only)
+    timeout_s: float = 1800.0
 
 
 @dataclass(frozen=True)
@@ -153,6 +173,7 @@ class AppConfig:
     mastering: MasteringConfig = field(default_factory=MasteringConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
     casting: CastingConfig = field(default_factory=CastingConfig)
+    voicedesign: VoiceDesignConfig = field(default_factory=VoiceDesignConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
 
     def to_snapshot(self) -> dict[str, Any]:
@@ -211,6 +232,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
     mastering_raw = _section(raw, "mastering")
     pipeline_raw = _section(raw, "pipeline")
     casting_raw = _section(raw, "casting")
+    voicedesign_raw = _section(raw, "voicedesign")
     paths_raw = _section(raw, "paths")
 
     def as_tuple(key: str, default: tuple[str, ...], source: dict[str, Any]) -> tuple[str, ...]:
@@ -261,6 +283,13 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         ),
         casting=CastingConfig(
             **{k: casting_raw[k] for k in CastingConfig.__dataclass_fields__ if k in casting_raw}
+        ),
+        voicedesign=VoiceDesignConfig(
+            **{
+                k: voicedesign_raw[k]
+                for k in VoiceDesignConfig.__dataclass_fields__
+                if k in voicedesign_raw
+            }
         ),
         paths=PathsConfig(work_dir=work_dir),
     )

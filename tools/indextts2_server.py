@@ -18,12 +18,21 @@ SmartNarrator config:
 
 Endpoints:
   GET  /health
-  POST /tts  JSON body with text, spk_audio_prompt, output_path, emo_* fields
+  POST /tts  JSON body with text plus either
+             - spk_audio_prompt + output_path (file paths on *this* machine), or
+             - spk_audio_b64 [+ emo_audio_b64] and return_audio=true (WAV bytes;
+               the result comes back as audio_b64). Use this when SmartNarrator
+               runs on another machine (e.g. this server on a Mac Studio).
+
+Path mode lets callers read and write files by path, so it is only enabled when
+listening on localhost, unless --allow-paths is given.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import ipaddress
 import json
 import os
 import re
@@ -47,6 +56,8 @@ STATE: dict[str, Any] = {
     "use_qwen_emo": False,
     "loaded_sec": 0.0,
     "root": "",
+    "device": "",
+    "allow_paths": True,
 }
 LOCK = threading.Lock()
 
@@ -91,6 +102,7 @@ def load_engine(root: str, version: str) -> None:
                 engine="indextts25",
                 version="2.5",
                 use_qwen_emo=want_qwen,
+                device=str(getattr(tts, "device", "")),
                 ready=True,
                 loaded_sec=round(time.time() - t0, 1),
             )
@@ -113,6 +125,7 @@ def load_engine(root: str, version: str) -> None:
                 engine="indextts2",
                 version="2",
                 use_qwen_emo=True,
+                device=str(getattr(tts, "device", "")),
                 ready=True,
                 loaded_sec=round(time.time() - t0, 1),
             )
@@ -128,7 +141,42 @@ def load_engine(root: str, version: str) -> None:
         traceback.print_exc()
 
 
-def synthesize(payload: dict[str, Any]) -> str:
+def _write_b64(data: str, tmp_dir: str, name: str) -> str:
+    path = os.path.join(tmp_dir, name)
+    with open(path, "wb") as fh:
+        fh.write(base64.b64decode(data.encode("ascii"), validate=True))
+    return path
+
+
+def synthesize(payload: dict[str, Any]) -> dict[str, Any]:
+    """Run one synthesis. Returns {"output_path"} (path mode) or {"audio_b64"} (upload mode)."""
+    text = (payload.get("text") or "").strip()
+    if not text:
+        raise ValueError("text is required")
+    upload = bool(payload.get("spk_audio_b64"))
+    with tempfile.TemporaryDirectory(prefix="sn_indextts_in_") as tmp_dir:
+        payload = dict(payload)
+        if upload:
+            payload["spk_audio_prompt"] = _write_b64(payload.pop("spk_audio_b64"), tmp_dir, "spk.wav")
+            if payload.get("emo_audio_b64"):
+                payload["emo_audio_prompt"] = _write_b64(payload.pop("emo_audio_b64"), tmp_dir, "emo.wav")
+            payload["output_path"] = os.path.join(tmp_dir, "out.wav")
+        else:
+            if not STATE["allow_paths"]:
+                raise PermissionError(
+                    "this server only accepts uploaded audio (spk_audio_b64); "
+                    "set tts.transfer: upload on the client, or start the server with --allow-paths"
+                )
+            payload.pop("emo_audio_b64", None)
+        out = _synthesize_paths(payload)
+        if upload or payload.get("return_audio"):
+            with open(out, "rb") as fh:
+                audio = base64.b64encode(fh.read()).decode("ascii")
+            return {"audio_b64": audio}
+        return {"output_path": out}
+
+
+def _synthesize_paths(payload: dict[str, Any]) -> str:
     tts = STATE["tts"]
     text = (payload.get("text") or "").strip()
     out = payload.get("output_path") or ""
@@ -209,6 +257,8 @@ class Handler(BaseHTTPRequestHandler):
                     "error": STATE["error"],
                     "loadedSec": STATE["loaded_sec"],
                     "qwenEmo": STATE["use_qwen_emo"],
+                    "device": STATE["device"],
+                    "transfer": ["upload", "path"] if STATE["allow_paths"] else ["upload"],
                 },
             )
         else:
@@ -225,20 +275,31 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             t0 = time.time()
-            out = synthesize(payload)
+            result = synthesize(payload)
             self._json(
                 200,
                 {
                     "ok": True,
                     "engine": STATE["engine"],
                     "version": STATE["version"],
-                    "output_path": out,
+                    **result,
                     "elapsedSec": round(time.time() - t0, 2),
                 },
             )
+        except PermissionError as exc:
+            self._json(403, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             self._json(500, {"ok": False, "error": str(exc)})
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def main() -> None:
@@ -252,7 +313,14 @@ def main() -> None:
         choices=["auto", "2", "2.5"],
         help="Prefer IndexTTS-2.5 when checkpoints/ exists (default: auto)",
     )
+    ap.add_argument(
+        "--allow-paths",
+        action="store_true",
+        help="Accept file paths from clients even when not bound to localhost "
+        "(only for a filesystem shared with trusted machines)",
+    )
     args = ap.parse_args()
+    STATE["allow_paths"] = args.allow_paths or _is_loopback(args.host)
     root = str(Path(args.root).resolve())
     STATE["root"] = root
     server = ThreadingHTTPServer((args.host, args.port), Handler)

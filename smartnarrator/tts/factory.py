@@ -40,6 +40,7 @@ def get_synthesizer(config: TtsConfig) -> Synthesizer:
             use_bf16=config.use_bf16,
             version=config.version,
             timeout_s=config.timeout_s,
+            transfer=config.transfer,
         )
     raise ValueError(
         f"unknown tts.engine {config.engine!r}; supported: stub, indextts2"

@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from smartnarrator.proof import agent as proof_agent
+from smartnarrator.proof import director as proof_director
 from smartnarrator.proof import service as proof_service
 from smartnarrator.proof.tasks import (
     LOG_DIR,
@@ -31,6 +32,7 @@ APP_DIR = Path(__file__).with_name("app")
 # Endpoints that work without an active project.
 _PROJECT_FREE_PREFIXES = ("/api/projects", "/api/tasks", "/api/runs", "/api/import/project")
 _MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+_CASTING_ACTIONS = ("spec", "lock", "choose-take", "compile")
 
 
 class ProofHandler(BaseHTTPRequestHandler):
@@ -435,6 +437,13 @@ class ProofHandler(BaseHTTPRequestHandler):
                 )
                 self._json(200, {"ok": True, "beat": beat})
                 return
+            if path.startswith("/api/beats/") and path.endswith("/redirect"):
+                beat_id = path[len("/api/beats/") : -len("/redirect")]
+                result = proof_director.redirect_beat(
+                    self.job_id, beat_id, str(body.get("note") or ""), **kw
+                )
+                self._json(200, {"ok": True, **result})
+                return
             if path.startswith("/api/beats/") and path.endswith("/agent"):
                 beat_id = path[len("/api/beats/") : -len("/agent")]
                 result = proof_agent.agentic_fix(
@@ -542,6 +551,44 @@ class ProofHandler(BaseHTTPRequestHandler):
                         "bytes": len(raw),
                     },
                 )
+                return
+            if path.startswith("/api/cast/") and path.rsplit("/", 1)[-1] in _CASTING_ACTIONS:
+                entity_key = unquote(path[len("/api/cast/") :].rsplit("/", 1)[0])
+                action = path.rsplit("/", 1)[-1]
+                if action == "spec":
+                    result = proof_service.update_casting_spec(
+                        self.job_id,
+                        entity_key,
+                        {k: body.get(k) for k in proof_service.EDITABLE_SPEC_FIELDS},
+                        **kw,
+                    )
+                elif action == "lock":
+                    result = proof_service.set_casting_lock(
+                        self.job_id, entity_key, bool(body.get("locked", True)), **kw
+                    )
+                elif action == "choose-take":
+                    result = proof_service.choose_casting_take(
+                        self.job_id, entity_key, str(body.get("path") or ""), **kw
+                    )
+                else:  # compile: LLM casting spec only (no GPU)
+                    from smartnarrator.voices.service import cast_voices
+
+                    result = cast_voices(
+                        self.job_id,
+                        slots=[entity_key],
+                        dry_run=True,
+                        recompile=bool(body.get("recompile", True)),
+                        **kw,
+                    )
+                    slot = (result.get("slots") or [{}])[0]
+                    if slot.get("status") in ("error", "invalid", "skipped_locked"):
+                        raise proof_service.ProofError(
+                            "; ".join(
+                                [slot.get("error") or "", *(slot.get("validation_errors") or [])]
+                            ).strip("; ")
+                            or f"casting did not run ({slot.get('status')})"
+                        )
+                self._json(200, {"ok": True, **result})
                 return
             if path.startswith("/api/cast/") and path.endswith("/regenerate-seed"):
                 from smartnarrator.voices.service import cast_voices

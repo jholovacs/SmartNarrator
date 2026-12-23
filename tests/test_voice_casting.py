@@ -894,3 +894,15 @@ def test_forge_renders_takes_and_promotes_only_unassigned_slots(
     assert doc["forge"]["seeds"] == [1234, 1234 + 7919]
     assert doc["forge"]["promotion"]["promoted"] is True
     assert doc["forge"]["voice_design_prompt"] == doc["spec"]["voice_design_prompt"]
+
+
+def test_design_request_sends_absolute_out_path(tmp_path: Path, monkeypatch) -> None:
+    # The worker runs with cwd=vendor/qwen-tts; a relative path would write there.
+    monkeypatch.chdir(tmp_path)
+    req = DesignRequest(
+        slot_slug="s", take=1, instruct="i", text="t", seed=1,
+        out_path=Path("voices/s/candidates/_raw/take_1.wav"),
+    )
+    sent = Path(req.to_json()["out_path"])
+    assert sent.is_absolute()
+    assert sent == (tmp_path / "voices/s/candidates/_raw/take_1.wav").resolve()

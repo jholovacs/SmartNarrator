@@ -207,6 +207,8 @@ class CliTaskRunner:
                 argv += ["cast-voices", "--job", job_id]
                 if opts.get("dry_run"):
                     argv.append("--dry-run")
+                if opts.get("recompile"):
+                    argv.append("--recompile")
             else:
                 argv += [action, job_id]
                 if action in ("synth", "master") and opts.get("force"):

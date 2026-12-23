@@ -62,6 +62,8 @@ uv run smartnarrator indextts-serve
 
 `config.yaml` already points at `engine: indextts2` / `http://127.0.0.1:9880`.
 
+The IndexTTS and VoiceDesign servers can also run on another machine (for example an Apple Silicon Mac): `make serve-tts SERVE_HOST=0.0.0.0` and `make serve-voicedesign SERVE_HOST=0.0.0.0` there, then `make config FORCE_CONFIG=1 TTS_ENDPOINT=http://<host>:9880 VOICEDESIGN_ENDPOINT=http://<host>:9881` here. Audio is sent over HTTP, so no shared folders are needed. See [PREREQUISITES.md](PREREQUISITES.md#running-the-tts-engines-on-another-machine).
+
 Characters need a short reference WAV on each `voice_profiles.reference_audio_path`. Beat `tenor_mood_tone` / `delivery_notes` drive emotion. Assign in review → `import-review` → `approve` → `synth`.
 
 Supported inputs: `.txt`, `.md`, `.epub`.

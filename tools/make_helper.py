@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stdlib-only helper behind the Makefile (runs before the project venv exists).
 
-  check   verify python / uv / ffmpeg and reachability of the LLM endpoint
+  check   verify python / uv / ffmpeg, the LLM endpoint, and any TTS servers
   config  create config.yaml from config.example.yaml (or update it with --force)
 """
 
@@ -24,6 +24,8 @@ EXAMPLE = ROOT / "config.example.yaml"
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_CASTING_MODEL = "qwen3:14b"
 MIN_PYTHON = (3, 11)
+TRANSFER_MODES = ("auto", "path", "upload")
+LOCAL_WORDS = {"local", "none", "null", "off"}
 
 
 # ------------------------------------------------------------------ yaml (line-based)
@@ -119,6 +121,18 @@ def plan_config(text: str, args: argparse.Namespace) -> dict[tuple[str, str], st
         plan[("casting", "model_name")] = casting
     elif get_value(text, "casting", "model_name") is None:
         plan[("casting", "model_name")] = DEFAULT_CASTING_MODEL
+    tts = _clean(getattr(args, "tts_endpoint", ""))
+    if tts:
+        plan[("tts", "endpoint")] = tts.rstrip("/")
+    transfer = _clean(getattr(args, "tts_transfer", ""))
+    if transfer:
+        if transfer not in TRANSFER_MODES:
+            raise SystemExit(f"TTS_TRANSFER must be one of {', '.join(TRANSFER_MODES)}")
+        plan[("tts", "transfer")] = transfer
+    vd = _clean(getattr(args, "voicedesign_endpoint", ""))
+    if vd:
+        # "local" = run VoiceDesign on this machine (vendor/qwen-tts).
+        plan[("voicedesign", "endpoint")] = None if vd.casefold() in LOCAL_WORDS else vd.rstrip("/")
     return plan
 
 
@@ -166,6 +180,9 @@ def _print_summary(text: str) -> None:
     print(f"  llm.model_name           = {llm_model}")
     print(f"  pipeline.director_model  = {director or f'(llm.model_name: {llm_model})'}")
     print(f"  casting.model_name       = {get_value(text, 'casting', 'model_name')}")
+    print(f"  tts.endpoint             = {get_value(text, 'tts', 'endpoint')}")
+    print(f"  tts.transfer             = {get_value(text, 'tts', 'transfer') or 'auto'}")
+    print(f"  voicedesign.endpoint     = {get_value(text, 'voicedesign', 'endpoint') or '(local vendor/qwen-tts)'}")
 
 
 # ------------------------------------------------------------------ check
@@ -211,6 +228,19 @@ def _probe_llm(base_url: str, api_key: str | None) -> tuple[bool, str, list[str]
         return False, f"cannot reach {req.full_url} ({reason})", []
     models = [str(m.get("id")) for m in body.get("data", []) if isinstance(m, dict)]
     return True, f"{len(models)} model(s) at {req.full_url}", models
+
+
+def _probe_health(endpoint: str) -> tuple[bool, str]:
+    """GET <endpoint>/health of an IndexTTS or VoiceDesign server."""
+    url = endpoint.rstrip("/") + "/health"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8") or "{}")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return False, f"cannot reach {url} ({getattr(exc, 'reason', exc)})"
+    state = "ready" if body.get("ready") else f"loading{': ' + body['error'] if body.get('error') else ''}"
+    device = f" on {body['device']}" if body.get("device") else ""
+    return bool(body.get("ready")), f"{body.get('engine', 'server')} {state}{device} at {endpoint}"
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -262,6 +292,17 @@ def cmd_check(args: argparse.Namespace) -> int:
                 hit = model in models or f"{model}:latest" in models
                 report(hit or None, label, model if hit else f"{model} is not listed by the server")
 
+    tts_ep = _clean(getattr(args, "tts_endpoint", "")) or get_value(text, "tts", "endpoint")
+    if tts_ep and (get_value(text, "tts", "engine") or "stub") != "stub":
+        ok, detail = _probe_health(tts_ep)
+        report(ok or None, "tts server", detail if ok else f"{detail} (start it: make serve-tts)")
+    vd_raw = _clean(getattr(args, "voicedesign_endpoint", ""))
+    vd_ep = None if (vd_raw or "").casefold() in LOCAL_WORDS else vd_raw
+    vd_ep = vd_ep or (None if vd_raw else get_value(text, "voicedesign", "endpoint"))
+    if vd_ep:
+        ok, detail = _probe_health(vd_ep)
+        report(ok or None, "voicedesign", detail if ok else f"{detail} (start it: make serve-voicedesign)")
+
     if not CONFIG.is_file():
         report(None, "config", "config.yaml missing - `make setup` creates it")
     print("All required checks passed." if not failures else f"{failures} required check(s) failed.")
@@ -281,6 +322,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--llm-model", default="")
         p.add_argument("--director-model", default="")
         p.add_argument("--casting-model", default="")
+        p.add_argument("--tts-endpoint", default="")
+        p.add_argument("--tts-transfer", default="")
+        p.add_argument("--voicedesign-endpoint", default="")
         if name == "config":
             p.add_argument("--force", action="store_true", help="edit an existing config.yaml")
     args = parser.parse_args(argv)

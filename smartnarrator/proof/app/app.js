@@ -59,6 +59,7 @@
     taskTimer: null,
     taskSeenId: null,
     taskSeenStatus: null,
+    dirResult: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -73,6 +74,7 @@
   function setStatus(msg) {
     $("statusMsg").textContent = msg || "";
     if (state.tab === "finishing") setFinishStatus(msg);
+    if (state.tab === "voices") $("voicesStatus").textContent = msg || "";
   }
 
   function formatElapsed(ms) {
@@ -217,22 +219,31 @@
     $("dryNowPlaying").textContent = `#${state.dryIndex + 1}/${dry.length} · ${speaker} — ${preview}`;
   }
 
-  function refOptions(selectedPath, placeholder = "— choose reference —") {
+  function refOptions(selectedPath, placeholder = "— choose reference —", slotSlug = "") {
     const refs = state.voices.references || [];
     const norm = (p) => (p || "").replace(/\\/g, "/").toLowerCase();
     const sel = norm(selectedPath);
+    const groups = [
+      [`This slot · voices/${slotSlug || "?"}/`, (r) => slotSlug && r.slot === slotSlug],
+      ["Other cast slots", (r) => r.slot && r.slot !== slotSlug],
+      ["Library clips · voices/*.wav", (r) => !r.slot && !r.label.startsWith("indextts/")],
+      ["IndexTTS examples", (r) => !r.slot && r.label.startsWith("indextts/")],
+    ];
     let html = `<option value="">${escapeHtml(placeholder)}</option>`;
-    for (const r of refs) {
-      const rNorm = norm(r.path);
-      const selected =
-        sel &&
-        (rNorm === sel ||
-          (!sel.includes("/") && rNorm.endsWith("/" + sel)))
-          ? " selected"
-          : "";
-      html += `<option value="${escapeAttr(r.path)}"${selected}>${escapeHtml(
-        r.label
-      )}</option>`;
+    for (const [label, test] of groups) {
+      const items = refs.filter(test);
+      if (!items.length) continue;
+      html += `<optgroup label="${escapeAttr(label)}">`;
+      for (const r of items) {
+        const rNorm = norm(r.path);
+        const selected =
+          sel && (rNorm === sel || (!sel.includes("/") && rNorm.endsWith("/" + sel)))
+            ? " selected"
+            : "";
+        const text = slotSlug && r.slot === slotSlug ? r.label.slice(slotSlug.length + 1) : r.label;
+        html += `<option value="${escapeAttr(r.path)}"${selected}>${escapeHtml(text)}</option>`;
+      }
+      html += "</optgroup>";
     }
     if (selectedPath && !refs.some((r) => norm(r.path) === sel)) {
       html += `<option value="${escapeAttr(selectedPath)}" selected>${escapeHtml(
@@ -248,17 +259,18 @@
     const discovered = c.discovered_reference_bank || {};
     const merged = c.reference_bank || {};
     const count = Object.keys(merged).length;
+    const slug = c.slot?.slug || "";
     const rows = buckets
       .map((mood) => {
         const expVal = explicit[mood] || "";
         const discVal = discovered[mood] || "";
         const autoLabel = discVal
           ? `auto: ${discVal.split(/[/\\]/).slice(-2).join("/")}`
-          : "— fallback to neutral / primary —";
+          : "— falls back to neutral / primary —";
         return `<div class="mood-slot">
           <label>${escapeHtml(mood)}${discVal && !expVal ? ' <span class="sub">(auto)</span>' : ""}
             <div class="ref-row">
-              <select data-mood-ref="${escapeAttr(mood)}">${refOptions(expVal, autoLabel)}</select>
+              <select data-mood-ref="${escapeAttr(mood)}">${refOptions(expVal, autoLabel, slug)}</select>
               <button type="button" class="icon-btn" data-act="audition-mood" data-mood="${escapeAttr(
                 mood
               )}" data-disc="${escapeAttr(discVal)}" title="Play raw ${escapeAttr(mood)} clip">▶</button>
@@ -267,57 +279,355 @@
         </div>`;
       })
       .join("");
-    return `<details class="mood-bank"${count > 0 ? " open" : ""}>
-      <summary>Mood reference bank (${count} active · optional per-mood WAVs)</summary>
-      <p class="hint">Assign mood clips or drop files in <code>voices/&lt;slot_slug&gt;/&lt;mood&gt;.wav</code>. Unassigned moods fall back to <code>neutral</code> or the primary clip.</p>
+    return `<details class="mood-bank">
+      <summary>Mood clips (${count} of ${buckets.length} set)</summary>
+      <p class="hint">Optional. Drop WAVs at <code>voices/${escapeHtml(slug)}/&lt;mood&gt;.wav</code> (picked up automatically) or assign them here. Beats route to the clip for their mood; unset moods use <code>neutral.wav</code> / the primary clip.</p>
       <div class="mood-bank-grid">${rows}</div>
     </details>`;
   }
 
-  function castingControls(c) {
-    const cast = c.casting;
-    if (!cast) {
-      return `<details class="mood-bank casting">
-      <summary>AI voice casting (not run yet)</summary>
-      <p class="hint">Run <code>smartnarrator cast-voices --job &lt;job_id&gt; --dry-run</code> to compile a VoiceDesign prompt, or generate seed takes now.</p>
-      <div class="row"><button type="button" data-act="regen-seed">Generate seed takes</button></div>
-    </details>`;
+  const STAGES = {
+    needs_spec: { n: 1, label: "Needs casting spec" },
+    spec_ready: { n: 2, label: "Spec ready · render takes" },
+    takes_ready: { n: 3, label: "Takes ready · choose one" },
+    voice_chosen: { n: 4, label: "Voice chosen" },
+  };
+
+  function stageChip(slot) {
+    const st = STAGES[slot?.stage] || STAGES.needs_spec;
+    return `<span class="stage-chip stage-${escapeAttr(slot?.stage || "needs_spec")}">${
+      slot?.stage === "voice_chosen" ? "✓" : st.n
+    } · ${escapeHtml(st.label)}</span>`;
+  }
+
+  function castSlots() {
+    return state.cast.filter((c) => c.slot?.is_slot !== false);
+  }
+
+  function sharedGpu() {
+    const e = state.voices.engines;
+    return !e || (!e.voicedesign?.endpoint && !e.tts?.remote);
+  }
+
+  function renderEngines() {
+    const e = state.voices.engines;
+    if (!e) {
+      $("engineInfo").textContent = "";
+      return;
     }
-    const takes = (cast.takes || [])
+    const where = (endpoint, remote, local) =>
+      !endpoint ? local : `${remote ? "remote server" : "local server"} ${endpoint}`;
+    $("engineInfo").innerHTML = `
+      <span><strong>Speech (IndexTTS):</strong> ${escapeHtml(
+        e.tts.endpoint ? where(e.tts.endpoint, e.tts.remote, "") : `${e.tts.engine} engine (no server)`
+      )}${e.tts.upload ? " · audio sent over the network" : ""}</span>
+      <span><strong>Takes (VoiceDesign):</strong> ${escapeHtml(
+        where(e.voicedesign.endpoint, e.voicedesign.remote, "this computer (vendor/qwen-tts)")
+      )}</span>
+      <span class="sub">Change in config.yaml (<code>tts.endpoint</code>, <code>voicedesign.endpoint</code>) or <code>make config</code>.</span>`;
+  }
+
+  function renderCastOverview() {
+    renderEngines();
+    const slots = castSlots();
+    const chosen = slots.filter((c) => c.slot?.stage === "voice_chosen").length;
+    const locked = slots.filter((c) => c.slot?.locked).length;
+    $("castSummary").textContent = slots.length
+      ? `${chosen}/${slots.length} slots have a cast voice${locked ? ` · ${locked} locked` : ""}`
+      : "No cast slots yet — run Resume analysis first.";
+    $("castOverview").innerHTML = slots
+      .map(
+        (c) => `<button type="button" class="slot-chip" data-jump="${escapeAttr(c.entity_key)}">
+          <strong>${escapeHtml(c.canonical_name)}</strong>
+          <span class="sub">${escapeHtml(c.slot?.slot_type || "")} · ${c.beat_count || 0} beats${
+          c.slot?.locked ? " · 🔒" : ""
+        }</span>
+          ${stageChip(c.slot)}
+        </button>`
+      )
+      .join("");
+  }
+
+  function wordCount(text) {
+    return (String(text || "").match(/[A-Za-z0-9'’]+/g) || []).length;
+  }
+
+  function specSection(c) {
+    const cast = c.casting;
+    const locked = Boolean(c.slot?.locked);
+    if (!cast || !cast.spec || !Object.keys(cast.spec).length) {
+      return `<section class="vstep">
+        <h4><span class="vstep-n">1</span> Casting spec</h4>
+        <p class="hint">The LLM reads this character's lines and narration (casting model from <code>casting.model_name</code>) and writes an acoustic spec: age, timbre, accent, pace, a VoiceDesign prompt and a sample line. Saved to <code>voices/${escapeHtml(
+          c.slot?.slug || "?"
+        )}/casting.json</code>.</p>
+        <div class="row"><button type="button" class="primary" data-act="compile"${
+          locked ? " disabled" : ""
+        }>Compile casting spec</button></div>
+      </section>`;
+    }
+    const spec = cast.spec;
+    const facts = [
+      ["Age / gender", spec.age_gender],
+      ["Pitch / timbre", spec.pitch_timbre],
+      ["Accent / diction", spec.accent_diction],
+      ["Pace / cadence", spec.pace_cadence],
+    ]
+      .filter(([, v]) => v)
+      .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`)
+      .join("");
+    const val = cast.validation || {};
+    const issues = [
+      ...(val.errors || []).map((e) => `<li class="err">${escapeHtml(e)}</li>`),
+      ...(val.warnings || []).map((w) => `<li class="warn">${escapeHtml(w)}</li>`),
+    ].join("");
+    const ev = cast.evidence || {};
+    const evLines = [...(ev.sample_dialogue_lines || []), ...(ev.narration_mentions || [])];
+    const words = wordCount(spec.sample_line);
+    const when = cast.edited_at ? `edited ${fmtWhen(cast.edited_at)}` : `compiled ${fmtWhen(cast.compiled_at)}`;
+    return `<section class="vstep">
+      <h4><span class="vstep-n">1</span> Casting spec <span class="sub">${escapeHtml(cast.model || "")} · ${escapeHtml(
+        when
+      )}</span></h4>
+      <dl class="spec-facts">${facts}</dl>
+      ${spec.rationale ? `<p class="hint spec-why">${escapeHtml(spec.rationale)}</p>` : ""}
+      ${issues ? `<ul class="spec-issues">${issues}</ul>` : ""}
+      <label>VoiceDesign prompt
+        <textarea data-spec="voice_design_prompt" rows="3"${locked ? " disabled" : ""}>${escapeHtml(
+          spec.voice_design_prompt || ""
+        )}</textarea>
+      </label>
+      <label>Sample line <span class="sub" data-words>${words} words ≈ ${(words / 2.6).toFixed(
+        0
+      )} s spoken · aim for 10–15 s takes</span>
+        <textarea data-spec="sample_line" rows="2"${locked ? " disabled" : ""}>${escapeHtml(
+          spec.sample_line || ""
+        )}</textarea>
+      </label>
+      <label>Emotional baseline
+        <input type="text" data-spec="emotional_baseline" value="${escapeAttr(
+          spec.emotional_baseline || ""
+        )}"${locked ? " disabled" : ""} />
+      </label>
+      <div class="row">
+        <button type="button" data-act="save-spec"${locked ? " disabled" : ""}>Save spec</button>
+        <button type="button" data-act="compile"${locked ? " disabled" : ""} title="Ask the casting LLM again (replaces hand edits)">Recompile with LLM</button>
+      </div>
+      ${
+        evLines.length
+          ? `<details class="evidence"><summary>Evidence the casting model saw (${evLines.length} lines)</summary><ul>${evLines
+              .map((l) => `<li>${escapeHtml(l)}</li>`)
+              .join("")}</ul></details>`
+          : ""
+      }
+    </section>`;
+  }
+
+  function takesSection(c) {
+    const cast = c.casting;
+    const locked = Boolean(c.slot?.locked);
+    const hasSpec = Boolean(cast?.spec && cast.spec.voice_design_prompt);
+    const takes = cast?.takes || [];
+    const rows = takes
       .map((t) => {
-        const secs = t.duration_ms ? ` · ${(t.duration_ms / 1000).toFixed(1)}s` : "";
-        return `<button type="button" class="icon-btn" data-act="audition-take" data-path="${escapeAttr(
-          t.path
-        )}" title="${escapeAttr(t.warning || `seed ${t.seed}`)}">▶ take ${escapeHtml(
-          String(t.take)
-        )}${escapeHtml(secs)}${t.warning ? " ⚠" : ""}</button>`;
+        const secs = t.duration_ms ? `${(t.duration_ms / 1000).toFixed(1)} s` : "";
+        if (!t.ok) {
+          return `<li class="take take-failed"><span>take ${escapeHtml(String(t.take))}</span>
+            <span class="run-error">${escapeHtml(t.error || "failed")}</span></li>`;
+        }
+        return `<li class="take${t.is_current ? " current" : ""}">
+          <button type="button" class="icon-btn" data-act="audition-take" data-path="${escapeAttr(
+            t.path
+          )}" title="Play take ${escapeAttr(String(t.take))}">▶</button>
+          <span>take ${escapeHtml(String(t.take))}</span>
+          <span class="sub">${escapeHtml(secs)} · seed ${escapeHtml(String(t.seed ?? "?"))}</span>
+          ${t.warning ? `<span class="take-warn" title="${escapeAttr(t.warning)}">⚠ length</span>` : ""}
+          ${
+            t.is_current
+              ? '<span class="stage-chip stage-voice_chosen">current voice</span>'
+              : `<button type="button" data-act="choose-take" data-path="${escapeAttr(t.path)}"${
+                  locked ? " disabled" : ""
+                }>Use as voice</button>`
+          }
+        </li>`;
       })
-      .join(" ");
-    return `<details class="mood-bank casting"${cast.takes && cast.takes.length ? " open" : ""}>
-      <summary>AI voice casting · ${escapeHtml(cast.slot_slug)}${cast.locked ? " (locked)" : ""}</summary>
-      <p class="hint"><strong>VoiceDesign prompt:</strong> ${escapeHtml(cast.voice_design_prompt || "—")}</p>
-      <p class="hint"><strong>Sample line:</strong> ${escapeHtml(cast.sample_line || "—")}</p>
-      <p class="hint">Edit <code>${escapeHtml(cast.casting_path)}</code> to refine. Takes appear under <code>candidates/</code> in the clip pickers above.</p>
-      <div class="row">${takes || '<span class="sub">No takes yet.</span>'}</div>
+      .join("");
+    return `<section class="vstep">
+      <h4><span class="vstep-n">2</span> Takes <span class="sub">Qwen3-TTS VoiceDesign${
+        cast?.generated_at ? ` · ${escapeHtml(fmtWhen(cast.generated_at))}` : ""
+      }</span></h4>
+      ${
+        rows
+          ? `<ul class="take-list">${rows}</ul>`
+          : `<p class="hint">${
+              hasSpec
+                ? "No takes yet. Rendering speaks the sample line in the designed voice, several times with different seeds."
+                : "Compile a casting spec first."
+            }</p>`
+      }
+      <p class="hint">“Use as voice” copies the take to <code>voices/${escapeHtml(
+        c.slot?.slug || "?"
+      )}/neutral.wav</code> (the previous one is kept in <code>candidates/</code>) and assigns it.${
+        sharedGpu() ? " Rendering needs the GPU — stop the IndexTTS server first on ~12 GB cards." : ""
+      }</p>
       <div class="row"><button type="button" data-act="regen-seed"${
-        cast.locked ? " disabled" : ""
-      }>Regenerate seed takes</button></div>
-    </details>`;
+        locked || !hasSpec ? " disabled" : ""
+      }>${takes.length ? "Render 3 more takes" : "Render 3 takes"}</button></div>
+    </section>`;
+  }
+
+  function voiceSection(c) {
+    const slot = c.slot || {};
+    const note = !c.reference_audio_path
+      ? '<p class="hint warn">No voice assigned yet — choose a take above or pick a clip.</p>'
+      : slot.primary_in_slot
+        ? `<p class="hint">Using <code>${escapeHtml(slot.primary_label || "")}</code> from this slot's folder.</p>`
+        : `<p class="hint warn">Using library clip <code>${escapeHtml(
+            slot.primary_label || ""
+          )}</code>, not this slot's cast voice. Choose a take above to switch.</p>`;
+    return `<section class="vstep">
+      <h4><span class="vstep-n">3</span> Voice &amp; mood clips</h4>
+      ${note}
+      <label>Primary reference clip
+        <div class="ref-row">
+          <select data-ref>${refOptions(c.reference_audio_path, "— choose reference —", slot.slug)}</select>
+          <button type="button" class="icon-btn" data-act="audition-ref" title="Play primary reference clip">▶</button>
+        </div>
+      </label>
+      ${moodBankControls(c)}
+    </section>`;
+  }
+
+  function synthSection(c) {
+    const params = c.engine_params || {};
+    const pinnedEmo = Array.isArray(params.emo_vector);
+    const buckets = c.mood_buckets || state.voices.mood_buckets || DEFAULT_MOOD_BUCKETS;
+    const defaultPreviewMood = c.is_narrator ? "calm" : "neutral";
+    const duration =
+      params.duration_factor != null
+        ? Number(params.duration_factor)
+        : Number(c.speed) > 0
+          ? 1 / Number(c.speed)
+          : 1.08;
+    const speed = duration > 0 ? 1 / duration : 1;
+    return `<section class="vstep">
+      <h4><span class="vstep-n">4</span> Preview &amp; synthesis <span class="sub">IndexTTS · ${escapeHtml(
+        c.voice_engine || "—"
+      )} · profile v${escapeHtml(String(c.voice_version ?? "?"))}</span></h4>
+      <div class="preview-row">
+        <label>Preview mood
+          <select data-preview-mood>
+            ${buckets
+              .map(
+                (m) =>
+                  `<option value="${escapeAttr(m)}"${m === defaultPreviewMood ? " selected" : ""}>${escapeHtml(m)}</option>`
+              )
+              .join("")}
+          </select>
+        </label>
+        <label>Preview line
+          <input type="text" data-preview-text placeholder="${escapeAttr(
+            c.casting?.spec?.sample_line || "How do we test it? I ask quietly…"
+          )}" />
+        </label>
+      </div>
+      <details class="mood-bank advanced">
+        <summary>Advanced IndexTTS controls</summary>
+        <label>Profile name
+          <input type="text" data-name value="${escapeAttr(c.voice_name || c.canonical_name || "")}" />
+        </label>
+        <div class="param-grid">
+          <label>Speaking rate (higher = faster)
+            <input type="number" data-speed min="0.5" max="2" step="0.05" value="${speed.toFixed(2)}" />
+          </label>
+          <label>Duration factor (higher = slower)
+            <input type="number" data-duration min="0.5" max="2" step="0.05" value="${duration.toFixed(2)}" />
+          </label>
+          <label>Emotion strength (emo alpha)
+            <input type="number" data-emo-alpha min="0" max="1" step="0.05" value="${Number(
+              params.emo_alpha ?? 0.6
+            ).toFixed(2)}" />
+          </label>
+          <label>Lang
+            <input type="text" data-lang value="${escapeAttr(params.lang || "EN")}" />
+          </label>
+          <label>Emotion baseline
+            <select data-baseline>
+              ${Object.keys(EMO_PRESETS)
+                .map((k) => {
+                  const selected = (c.emotion_baseline || "calm").toLowerCase() === k ? " selected" : "";
+                  return `<option value="${k}"${selected}>${k}</option>`;
+                })
+                .join("")}
+            </select>
+          </label>
+        </div>
+        <label class="check">
+          <input type="checkbox" data-pin-emo${pinnedEmo ? " checked" : ""} />
+          Pin a static emotion vector (off = per-beat mood routing through the mood clips)
+        </label>
+        <div class="preset-row">
+          ${Object.keys(EMO_PRESETS)
+            .map((k) => `<button type="button" data-preset="${k}">${escapeHtml(k)}</button>`)
+            .join("")}
+        </div>
+        <div class="emo-grid">${emoInputs(params)}</div>
+        <p class="hint">IndexTTS has no pitch control — pitch comes from the reference clip.</p>
+      </details>
+      <div class="row">
+        <button type="button" data-act="preview">Preview</button>
+        <button type="button" data-act="save" class="primary">Save voice</button>
+        <button type="button" data-act="resynth" title="Re-synthesize only this slot's stale beats">Re-synth ${escapeHtml(
+          String(c.beat_count || 0)
+        )} beats</button>
+      </div>
+    </section>`;
+  }
+
+  async function reloadVoices() {
+    const voices = await api("/api/voices");
+    state.cast = voices.cast || state.cast;
+    state.voices = {
+      profiles: voices.profiles || [],
+      references: voices.references || [],
+      mood_buckets: voices.mood_buckets || DEFAULT_MOOD_BUCKETS,
+      banks: voices.banks || {},
+      engines: voices.engines || null,
+    };
+    render();
+  }
+
+  async function castingAction(card, action, body = {}) {
+    const entity = card.dataset.entity;
+    const data = await api(`/api/cast/${encodeURIComponent(entity)}/${action}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    await reloadVoices();
+    return data;
+  }
+
+  function readSpecEdits(card) {
+    const out = {};
+    card.querySelectorAll("[data-spec]").forEach((el) => {
+      out[el.dataset.spec] = el.value;
+    });
+    return out;
   }
 
   async function regenerateSeed(card) {
     const entity = card.dataset.entity;
-    setStatus(`Generating VoiceDesign seed takes for ${entity}…`);
+    setStatus(`Rendering VoiceDesign takes for ${entity}…`);
     const data = await api(`/api/cast/${encodeURIComponent(entity)}/regenerate-seed`, {
       method: "POST",
       body: JSON.stringify({ takes: 3 }),
     });
-    await loadJob();
+    await reloadVoices();
     const slot = (data.slots || [])[0] || {};
     const promo = slot.promotion || {};
-    setStatus(
-      `Seed takes ready for ${entity}` +
-        (promo.promoted ? " · take 1 promoted to neutral.wav" : "")
+    setVoicesStatus(
+      `Takes ready for ${entity}` +
+        (promo.promoted ? " · take 1 became neutral.wav (slot had no voice)" : " · audition them and pick one")
     );
   }
 
@@ -328,8 +638,8 @@
     return EMO_LABELS.map(
       (label, i) => `<label>${escapeHtml(label)}
         <input type="number" min="0" max="1" step="0.05" data-emo="${i}" value="${Number(
-        vec[i] ?? 0
-      ).toFixed(2)}" />
+          vec[i] ?? 0
+        ).toFixed(2)}" />
       </label>`
     ).join("");
   }
@@ -355,112 +665,41 @@
   }
 
   function renderCast() {
-    const box = $("castList");
-    box.innerHTML = state.cast
-      .map((c) => {
-        const params = c.engine_params || {};
-        const pinnedEmo = Array.isArray(params.emo_vector);
-        const buckets = c.mood_buckets || state.voices.mood_buckets || DEFAULT_MOOD_BUCKETS;
-        const defaultPreviewMood = c.is_narrator ? "calm" : "neutral";
-        const duration =
-          params.duration_factor != null
-            ? Number(params.duration_factor)
-            : Number(c.speed) > 0
-              ? 1 / Number(c.speed)
-              : 1.08;
-        const speed = duration > 0 ? 1 / duration : 1;
-        return `<div class="cast-card" data-entity="${escapeAttr(
-          c.entity_key
-        )}" data-narrator="${c.is_narrator ? "1" : "0"}">
+    renderCastOverview();
+    const slots = castSlots();
+    const others = state.cast.length - slots.length;
+    $("castList").innerHTML =
+      slots
+        .map((c) => {
+          const slot = c.slot || {};
+          return `<div class="cast-card" id="cast-${escapeAttr(c.entity_key)}" data-entity="${escapeAttr(
+            c.entity_key
+          )}" data-narrator="${c.is_narrator ? "1" : "0"}">
           <header>
-            <strong>${escapeHtml(c.canonical_name)}${
-          c.is_narrator ? ' <span class="sub">(narrator slot)</span>' : ""
-        }</strong>
-            <span class="sub">${escapeHtml(c.entity_key)} · v${escapeHtml(
-              String(c.voice_version ?? "?")
-            )} · ${escapeHtml(c.voice_engine || "—")}</span>
-          </header>
-          <label>Profile name
-            <input type="text" data-name value="${escapeAttr(c.voice_name || c.canonical_name || "")}" />
-          </label>
-          <label>Primary reference clip (fallback)
-            <div class="ref-row">
-              <select data-ref>${refOptions(c.reference_audio_path)}</select>
-              <button type="button" class="icon-btn" data-act="audition-ref" title="Play primary reference clip">▶</button>
+            <div>
+              <strong>${escapeHtml(c.canonical_name)}</strong>
+              <span class="slot-type ${escapeAttr(slot.slot_type || "")}">${escapeHtml(slot.slot_type || "")}</span>
+              <div class="sub">voices/${escapeHtml(slot.slug || "?")}/ · ${c.beat_count || 0} beats · ${escapeHtml(
+                c.entity_key
+              )}</div>
             </div>
-          </label>
-          ${moodBankControls(c)}
-          ${castingControls(c)}
-          <div class="param-grid">
-            <label>Speaking rate (higher = faster)
-              <input type="number" data-speed min="0.5" max="2" step="0.05" value="${speed.toFixed(2)}" />
-            </label>
-            <label>Duration factor (higher = slower)
-              <input type="number" data-duration min="0.5" max="2" step="0.05" value="${duration.toFixed(2)}" />
-            </label>
-            <label>Emotion strength (emo alpha)
-              <input type="number" data-emo-alpha min="0" max="1" step="0.05" value="${Number(
-                params.emo_alpha ?? 0.6
-              ).toFixed(2)}" />
-            </label>
-            <label>Lang
-              <input type="text" data-lang value="${escapeAttr(params.lang || "EN")}" />
-            </label>
-            <label>Emotion baseline
-              <select data-baseline>
-                ${Object.keys(EMO_PRESETS)
-                  .map((k) => {
-                    const selected =
-                      (c.emotion_baseline || "calm").toLowerCase() === k ? " selected" : "";
-                    return `<option value="${k}"${selected}>${k}</option>`;
-                  })
-                  .join("")}
-              </select>
-            </label>
-            <label class="hint">Pitch
-              <input type="number" data-pitch value="0" disabled title="IndexTTS has no pitch control" />
-              <span class="sub">Not supported by IndexTTS — change the reference clip</span>
-            </label>
-          </div>
-          <label class="check">
-            <input type="checkbox" data-pin-emo${pinnedEmo ? " checked" : ""} />
-            Pin static emotion vector (leave unchecked for dynamic per-beat mood &amp; bank routing)
-          </label>
-          <div class="preset-row">
-            ${Object.keys(EMO_PRESETS)
-              .map(
-                (k) =>
-                  `<button type="button" data-preset="${k}">${escapeHtml(k)}</button>`
-              )
-              .join("")}
-          </div>
-          <div class="emo-grid">${emoInputs(params)}</div>
-          <p class="hint">Narration and dialogue slots use independent profiles — saving or re-synthesizing one never overwrites another.</p>
-          <div class="preview-row">
-            <label>Preview mood
-              <select data-preview-mood>
-                ${buckets
-                  .map(
-                    (m) =>
-                      `<option value="${escapeAttr(m)}"${
-                        m === defaultPreviewMood ? " selected" : ""
-                      }>${escapeHtml(m)}</option>`
-                  )
-                  .join("")}
-              </select>
-            </label>
-            <label>Preview line
-              <input type="text" data-preview-text placeholder="How do we test it? I ask quietly…" />
-            </label>
-          </div>
-          <div class="row">
-            <button type="button" data-act="preview">Preview mood</button>
-            <button type="button" data-act="save" class="primary">Save voice</button>
-            <button type="button" data-act="resynth">Re-synth character</button>
-          </div>
+            <div class="card-head-right">
+              ${stageChip(slot)}
+              <label class="check lock-toggle" title="Locked slots are never recompiled, re-rendered or re-promoted by cast-voices">
+                <input type="checkbox" data-act-lock${slot.locked ? " checked" : ""} /> 🔒 Lock
+              </label>
+            </div>
+          </header>
+          ${specSection(c)}
+          ${takesSection(c)}
+          ${voiceSection(c)}
+          ${synthSection(c)}
         </div>`;
-      })
-      .join("");
+        })
+        .join("") +
+      (others > 0
+        ? `<p class="hint cast-others">${others} other character(s) have no spoken lines and need no voice.</p>`
+        : "");
 
     const sel = $("speakerSelect");
     const cur = currentBeat();
@@ -566,6 +805,10 @@
       state.suppressAutosave = false;
       return;
     }
+    if (state.dirResult && state.dirResult.beat_id !== beat.id) {
+      state.dirResult = null;
+      renderDirResult();
+    }
     state.suppressAutosave = true;
     $("beatType").textContent = beat.beat_type || "";
     $("speakerChip").textContent = beat.speaker?.canonical_name || beat.speaker_label || "?";
@@ -624,6 +867,7 @@
       references: voices.references || [],
       mood_buckets: voices.mood_buckets || DEFAULT_MOOD_BUCKETS,
       banks: voices.banks || {},
+      engines: voices.engines || null,
     };
     $("titleInput").value = data.title || "";
     document.title = `${data.title || "Proof"} · SmartNarrator`;
@@ -1038,8 +1282,14 @@
 
   // ---------------------------------------------------------------- CLI tasks
 
+  function setVoicesStatus(msg) {
+    $("voicesStatus").textContent = msg || "";
+    setStatus(msg);
+  }
+
   function setPipelineStatus(msg) {
     $("pipelineStatus").textContent = msg || "";
+    $("voicesStatus").textContent = msg || "";
     $("projectsStatus").textContent = msg || "";
   }
 
@@ -1430,6 +1680,7 @@
       references: voices.references || [],
       mood_buckets: voices.mood_buckets || DEFAULT_MOOD_BUCKETS,
       banks: voices.banks || {},
+      engines: voices.engines || null,
     };
     render();
     setStatus(`Saved ${entity} voice — Re-synth character to hear changes`);
@@ -1709,6 +1960,124 @@
     setStatus(apply ? "Applied" : "Preview ready");
   }
 
+  function deliveryBrief(d) {
+    const x = d || {};
+    const flags = ["whisper", "shout", "hesitation"].filter((k) => x[k]);
+    return [x.pace || "moderate", x.intensity || "medium", ...flags].join(" · ");
+  }
+
+  function dirConf(c) {
+    return c ? `<span class="dir-conf dir-conf-${escapeAttr(c)}">${escapeHtml(c)}</span>` : "";
+  }
+
+  function renderDirResult() {
+    const box = $("dirResult");
+    const r = state.dirResult;
+    if (!r) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    const names = Object.fromEntries(state.cast.map((c) => [c.entity_key, c.canonical_name]));
+    const nameOf = (k) => (k ? names[k] || k : "—");
+    const cur = r.current || {};
+    const prop = r.proposal;
+    const rows = (r.spans || [])
+      .map((s) => {
+        const p = s.proposed;
+        const prev = s.previous || {};
+        const text = s.text.length > 140 ? `${s.text.slice(0, 140)}…` : s.text;
+        return `<li>
+          <q>${escapeHtml(text)}</q>
+          <div class="dir-line"><span class="sub">first pass</span>
+            ${escapeHtml(nameOf(prev.speaker || s.preparse?.speaker))} ${dirConf(prev.confidence)}
+            ${prev.evidence ? `<span class="sub">“${escapeHtml(String(prev.evidence).replace(/^llm:/, ""))}”</span>` : ""}</div>
+          <div class="dir-line"><span class="sub">now</span>
+            ${
+              p
+                ? `<strong>${escapeHtml(p.speaker_name)}</strong> ${dirConf(p.confidence)}
+                   <span class="sub">“${escapeHtml(p.evidence || "")}”</span>`
+                : '<span class="run-error">no answer</span>'
+            }</div>
+        </li>`;
+      })
+      .join("");
+    const diff = prop
+      ? `<table class="dir-diff">
+          <tr><th></th><th>Current</th><th>Director</th></tr>
+          <tr class="${cur.speaker_entity_key === prop.speaker_entity_key ? "" : "changed"}"><td>Speaker</td>
+            <td>${escapeHtml(nameOf(cur.speaker_entity_key))}</td><td>${escapeHtml(nameOf(prop.speaker_entity_key))}</td></tr>
+          <tr class="${(cur.tenor_mood_tone || "") === prop.tenor_mood_tone ? "" : "changed"}"><td>Mood</td>
+            <td>${escapeHtml(cur.tenor_mood_tone || "neutral")}</td><td>${escapeHtml(prop.tenor_mood_tone)}</td></tr>
+          <tr class="${deliveryBrief(cur.delivery_notes) === deliveryBrief(prop.delivery_notes) ? "" : "changed"}"><td>Delivery</td>
+            <td>${escapeHtml(deliveryBrief(cur.delivery_notes))}</td><td>${escapeHtml(deliveryBrief(prop.delivery_notes))}</td></tr>
+        </table>`
+      : "";
+    box.innerHTML = `
+      <div class="dir-head"><strong>Director's take</strong>
+        <span class="sub">${escapeHtml(r.model || "")}${r.note ? ` · hint: “${escapeHtml(r.note)}”` : ""}</span></div>
+      <ul class="dir-spans">${rows}</ul>
+      ${
+        r.speakers_disagree
+          ? '<p class="hint warn">The director gave different speakers for lines inside this beat. Applying uses the first line; split the beat to set the others separately.</p>'
+          : ""
+      }
+      ${diff}
+      <div class="row">
+        <button type="button" id="btnDirApply" class="primary"${prop ? "" : " disabled"}>Apply</button>
+        <button type="button" id="btnDirApplySynth"${prop ? "" : " disabled"}>Apply &amp; re-synth</button>
+        <button type="button" id="btnDirDismiss">Dismiss</button>
+      </div>`;
+    box.hidden = false;
+    $("btnDirApply").onclick = () =>
+      withBusy(() => applyDirector(false), { title: "Applying director's take…" });
+    $("btnDirApplySynth").onclick = () =>
+      withBusy(() => applyDirector(true), {
+        title: "Applying + re-synthesizing…",
+        detail: "Saving the director's values, then calling IndexTTS for this line.",
+      });
+    $("btnDirDismiss").onclick = () => {
+      state.dirResult = null;
+      renderDirResult();
+    };
+  }
+
+  async function runDirector() {
+    const beat = currentBeat();
+    if (!beat) return;
+    await flushAutosave();
+    state.dirResult = null;
+    renderDirResult();
+    setStatus("Asking the director…");
+    const data = await api(`/api/beats/${beat.id}/redirect`, {
+      method: "POST",
+      body: JSON.stringify({ note: $("dirNote").value || "" }),
+    });
+    state.dirResult = data;
+    renderDirResult();
+    setStatus("Director's take ready — review it, then Apply.");
+  }
+
+  async function applyDirector(resynth) {
+    const r = state.dirResult;
+    const beat = currentBeat();
+    if (!r?.proposal || !beat || beat.id !== r.beat_id) throw new Error("Re-run the director for this beat first");
+    const key = r.proposal.speaker_entity_key;
+    if (![...$("speakerSelect").options].some((o) => o.value === key)) {
+      throw new Error(`The director chose "${key}", which is not in this project's cast. Pick the speaker by hand.`);
+    }
+    state.suppressAutosave = true;
+    $("speakerSelect").value = key;
+    $("moodInput").value = r.proposal.tenor_mood_tone || "";
+    writeDeliveryControls(r.proposal.delivery_notes);
+    state.suppressAutosave = false;
+    await savePatch({ quiet: false });
+    state.dirResult = null;
+    renderDirResult();
+    if (resynth) await doResynth();
+    else setStatus("Director's take applied — Re-synth to hear it.");
+  }
+
   function escapeHtml(s) {
     return String(s)
       .replaceAll("&", "&amp;")
@@ -1881,6 +2250,24 @@
       render();
     });
   });
+  $("castList").addEventListener("input", (ev) => {
+    if (!ev.target.matches('[data-spec="sample_line"]')) return;
+    const words = wordCount(ev.target.value);
+    const label = ev.target.closest("label")?.querySelector("[data-words]");
+    if (label) label.textContent = `${words} words ≈ ${(words / 2.6).toFixed(0)} s spoken · aim for 10–15 s takes`;
+  });
+  $("castOverview").addEventListener("click", (ev) => {
+    const chip = ev.target.closest("[data-jump]");
+    if (chip) document.getElementById(`cast-${chip.dataset.jump}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  $("btnCastAllSpecs").onclick = () =>
+    startTask("cast-voices", { dry_run: true, recompile: $("castRecompile").checked })
+      .then(() => setVoicesStatus("Compiling casting specs for every unlocked slot (see Pipeline for the log)…"))
+      .catch((err) => setVoicesStatus(String(err.message || err)));
+  $("btnCastAllTakes").onclick = () =>
+    startTask("cast-voices", { dry_run: false, recompile: $("castRecompile").checked })
+      .then(() => setVoicesStatus("Rendering takes for every unlocked slot on the GPU (see Pipeline for the log)…"))
+      .catch((err) => setVoicesStatus(String(err.message || err)));
   $("castList").addEventListener("click", (ev) => {
     const presetBtn = ev.target.closest("button[data-preset]");
     if (presetBtn) {
@@ -1915,9 +2302,47 @@
       auditionRawClip(btn.dataset.path || "", `${card.dataset.entity} seed take`).catch((err) =>
         setStatus(String(err.message || err))
       );
+    } else if (act === "compile") {
+      const hasSpec = Boolean(card.querySelector("[data-spec]"));
+      if (hasSpec && !window.confirm("Recompile with the casting LLM? This replaces any hand edits to the prompt and sample line.")) {
+        return;
+      }
+      withBusy(
+        async () => {
+          await castingAction(card, "compile", { recompile: true });
+          setVoicesStatus(`Casting spec compiled for ${card.dataset.entity} — review it, then render takes.`);
+        },
+        {
+          title: "Compiling casting spec…",
+          detail: "The casting LLM is reading this character's evidence and writing an acoustic spec.",
+        }
+      );
+    } else if (act === "save-spec") {
+      withBusy(
+        async () => {
+          const data = await castingAction(card, "spec", readSpecEdits(card));
+          setVoicesStatus(
+            data.changed
+              ? `Spec saved${data.warnings?.length ? ` with ${data.warnings.length} warning(s)` : ""} — render new takes to hear it.`
+              : "Spec unchanged."
+          );
+        },
+        { title: "Saving casting spec…", detail: "Validating against the casting rules." }
+      );
+    } else if (act === "choose-take") {
+      withBusy(
+        async () => {
+          const data = await castingAction(card, "choose-take", { path: btn.dataset.path || "" });
+          setVoicesStatus(
+            `Take ${data.take ?? ""} is now ${card.dataset.entity}'s voice (neutral.wav)` +
+              (data.audio_changed ? " — Re-synth this slot to hear it in the book." : ".")
+          );
+        },
+        { title: "Setting voice…", detail: "Copying the take to neutral.wav and assigning it." }
+      );
     } else if (act === "regen-seed") {
       withBusy(() => regenerateSeed(card), {
-        title: "Generating VoiceDesign seed takes…",
+        title: "Rendering VoiceDesign takes…",
         detail:
           "Compiling the casting prompt if needed, then rendering takes with Qwen3-TTS VoiceDesign (loads the model; can take a few minutes).",
       });
@@ -1943,6 +2368,22 @@
   $("castList").addEventListener("change", (ev) => {
     const card = ev.target.closest(".cast-card");
     if (!card) return;
+    if (ev.target.matches("[data-act-lock]")) {
+      const locked = ev.target.checked;
+      castingAction(card, "lock", { locked })
+        .then(() =>
+          setVoicesStatus(
+            locked
+              ? `${card.dataset.entity} locked — cast-voices will leave it alone.`
+              : `${card.dataset.entity} unlocked.`
+          )
+        )
+        .catch((err) => {
+          ev.target.checked = !locked;
+          setVoicesStatus(String(err.message || err));
+        });
+      return;
+    }
     if (ev.target.matches("[data-emo]")) {
       const pin = card.querySelector("[data-pin-emo]");
       if (pin) pin.checked = true;
@@ -2008,6 +2449,11 @@
     });
   $("btnSplit").onclick = () => withBusy(doSplit, { title: "Splitting beat…" });
   $("btnMerge").onclick = () => withBusy(doMerge, { title: "Merging beats…" });
+  $("btnDirRun").onclick = () =>
+    withBusy(runDirector, {
+      title: "Asking the director…",
+      detail: "The director LLM is re-reading this line in context.",
+    });
   $("btnAiPreview").onclick = () =>
     withBusy(() => aiRun(false), {
       title: "Ask AI preview…",

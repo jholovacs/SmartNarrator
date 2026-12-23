@@ -30,7 +30,7 @@ from smartnarrator.voices.forge import (
     QWEN_VOICEDESIGN_MODEL,
     ForgeError,
     ForgePlan,
-    SubprocessVoiceDesignRunner,
+    runner_for_config,
     VoiceDesignRunner,
     finalize_slot_takes,
     forge_record,
@@ -248,7 +248,7 @@ def cast_voices(
         except ForgeError as exc:
             _entry(report, slug).update(status="error", error=str(exc))
 
-    voice_runner = runner or SubprocessVoiceDesignRunner()
+    voice_runner = runner or runner_for_config(cfg)
     requests = [r for p in plans.values() for r in p.requests]
     try:
         results = voice_runner.generate(requests)

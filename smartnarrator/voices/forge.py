@@ -64,7 +64,8 @@ class DesignRequest:
             "instruct": self.instruct,
             "text": self.text,
             "seed": self.seed,
-            "out_path": str(self.out_path),
+            # The worker runs with cwd=vendor/qwen-tts, so relative paths would land there.
+            "out_path": str(self.out_path.resolve()),
             "language": self.language,
         }
 
@@ -93,7 +94,7 @@ class SubprocessVoiceDesignRunner:
         *,
         project_dir: Path = VENDOR_QWEN_TTS,
         model: str = QWEN_VOICEDESIGN_MODEL,
-        device: str = "cuda:0",
+        device: str = "auto",
         worker_script: Path = WORKER_SCRIPT,
         timeout_s: float | None = None,
     ) -> None:
@@ -155,7 +156,7 @@ class SubprocessVoiceDesignRunner:
         by_path = {str(Path(r["out_path"])): r for r in raw if isinstance(r, dict)}
         out: list[DesignResult] = []
         for req in requests:
-            r = by_path.get(str(req.out_path))
+            r = by_path.get(str(req.out_path.resolve()))
             if r is None:
                 out.append(DesignResult(req.out_path, False, error="no result from worker"))
                 continue
@@ -168,6 +169,70 @@ class SubprocessVoiceDesignRunner:
                 )
             )
         return out
+
+
+class HttpVoiceDesignRunner:
+    """Render takes on a `voicedesign-serve` server (e.g. another machine); WAVs come back inline."""
+
+    batch_size = 16
+
+    def __init__(self, endpoint: str, *, timeout_s: float | None = 1800.0) -> None:
+        self.endpoint = endpoint.rstrip("/")
+        self.timeout_s = timeout_s
+
+    def generate(self, requests: Sequence[DesignRequest]) -> list[DesignResult]:
+        import base64
+
+        import httpx
+
+        out: list[DesignResult] = []
+        print(
+            f"[smartnarrator] VoiceDesign: {len(requests)} take(s) via {self.endpoint}",
+            file=sys.stderr,
+            flush=True,
+        )
+        for i in range(0, len(requests), self.batch_size):
+            batch = list(requests[i : i + self.batch_size])
+            jobs = [
+                {k: v for k, v in r.to_json().items() if k != "out_path"} for r in batch
+            ]
+            try:
+                with httpx.Client(timeout=self.timeout_s) as client:
+                    resp = client.post(f"{self.endpoint}/design", json={"jobs": jobs})
+            except httpx.HTTPError as exc:
+                raise ForgeError(f"VoiceDesign server unreachable at {self.endpoint}: {exc}") from exc
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+            if resp.status_code != 200 or not data.get("ok"):
+                raise ForgeError(
+                    f"VoiceDesign server error (HTTP {resp.status_code}): "
+                    f"{data.get('error') or resp.text[:300]}"
+                )
+            results = data.get("results") or []
+            for req, res in zip(batch, results + [None] * (len(batch) - len(results))):
+                if not isinstance(res, dict):
+                    out.append(DesignResult(req.out_path, False, error="no result from server"))
+                    continue
+                if not res.get("ok") or not res.get("audio_b64"):
+                    out.append(DesignResult(req.out_path, False, error=res.get("error") or "no audio"))
+                    continue
+                req.out_path.parent.mkdir(parents=True, exist_ok=True)
+                req.out_path.write_bytes(base64.b64decode(res["audio_b64"]))
+                out.append(DesignResult(req.out_path, True, sample_rate=res.get("sample_rate")))
+        return out
+
+
+def runner_for_config(cfg: Any) -> VoiceDesignRunner:
+    """Remote server when `voicedesign.endpoint` is set, else the local vendor/qwen-tts worker."""
+    vd = getattr(cfg, "voicedesign", None)
+    if vd is not None and vd.endpoint:
+        return HttpVoiceDesignRunner(vd.endpoint, timeout_s=vd.timeout_s)
+    return SubprocessVoiceDesignRunner(
+        device=vd.device if vd is not None else "auto",
+        timeout_s=vd.timeout_s if vd is not None else None,
+    )
 
 
 @dataclass

@@ -162,6 +162,16 @@
         <button type="button" id="btnResynth" class="primary">Re-synth</button>
       </div>
 
+      <h2>Director</h2>
+      <p class="hint">Ask the AI director to look at this line again (speaker, mood, delivery). Nothing changes until you apply it.</p>
+      <label>Hint (optional)
+        <input id="dirNote" type="text" maxlength="400" placeholder="e.g. Sylvester is answering Jenny here" />
+      </label>
+      <div class="row">
+        <button type="button" id="btnDirRun">Re-run director</button>
+      </div>
+      <div id="dirResult" class="dir-result" hidden></div>
+
       <h2>Ask AI</h2>
       <label>Instruction
         <textarea id="aiInstruction" rows="3" placeholder="Make this Jenny, quieter and more resigned"></textarea>
@@ -177,20 +187,34 @@
 
   <section id="viewVoices" class="view voices-view" role="tabpanel" aria-labelledby="tabVoices" hidden>
     <div class="voices-intro">
-      <div>
-        <h2>Cast voices</h2>
-        <p class="hint">Dialogue and narration are separate cast slots with separate voice profiles. Tune each independently, save, then re-synth only that character. Preview uses the current card’s controls.</p>
-        <div class="row">
+      <div class="voices-explain">
+        <h2>Voices</h2>
+        <p class="hint">Every cast slot gets its own designed voice. Narration and dialogue are separate slots, even for the same character, and each lives in <code>voices/&lt;slot&gt;/</code>.</p>
+        <ol class="voice-flow">
+          <li><strong>Casting spec</strong> — the LLM turns the character's evidence into a voice description.</li>
+          <li><strong>Takes</strong> — Qwen3-TTS VoiceDesign speaks a sample line in that voice (GPU).</li>
+          <li><strong>Choose</strong> — the take you pick becomes <code>neutral.wav</code>; optional mood clips sit beside it.</li>
+          <li><strong>Synthesize</strong> — IndexTTS clones that clip for every beat, routed by mood.</li>
+        </ol>
+        <div class="row cast-bulk">
+          <button type="button" id="btnCastAllSpecs" title="smartnarrator cast-voices --dry-run">Compile all specs</button>
+          <button type="button" id="btnCastAllTakes" title="smartnarrator cast-voices">Render takes for all slots</button>
+          <label class="check"><input type="checkbox" id="castRecompile" /> recompile specs (replaces hand edits)</label>
           <button type="button" id="btnExportVoices">Export voices</button>
           <button type="button" id="btnImportVoices">Import voices</button>
           <input type="file" id="fileImportVoices" accept=".zip,application/zip" hidden />
         </div>
+        <p id="engineInfo" class="engine-info"></p>
+        <p class="hint">Locked slots are skipped. Bulk runs go through the CLI in the background — follow them on the Pipeline tab.</p>
+        <p id="voicesStatus" class="status"></p>
       </div>
       <div class="preview-panel">
         <audio id="voicePreview" controls class="voice-preview"></audio>
-        <pre id="previewApplied" class="preview-applied">Preview applied params will show here.</pre>
+        <pre id="previewApplied" class="preview-applied">Play a take, clip or preview to hear it here.</pre>
       </div>
     </div>
+    <p id="castSummary" class="hint cast-summary"></p>
+    <div id="castOverview" class="cast-overview"></div>
     <div id="castList" class="cast-grid"></div>
   </section>
 

@@ -700,3 +700,406 @@ def test_delete_refused_while_a_command_runs_for_that_project(tmp_path: Path) ->
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Voices tab: casting spec / lock / choose take
+# ---------------------------------------------------------------------------
+
+
+def _casting_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, takes: int = 2):
+    """Seeded job + narrator casting.json and rendered takes under tmp_path/voices."""
+    from smartnarrator.voices.casting import (
+        CASTING_FORMAT,
+        CASTING_VERSION,
+        casting_path,
+        list_cast_slots,
+        save_casting,
+    )
+
+    job_id, work = _seed(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    conn = connect(work / job_id / "pipeline.db")
+    slot = next(s for s in list_cast_slots(conn, job_id) if s.is_narrator)
+    conn.close()
+    path = casting_path(Path("voices"), slot.slot_slug)
+    cand = path.parent / "candidates"
+    cand.mkdir(parents=True)
+    take_rows = []
+    for n in range(1, takes + 1):
+        wav = cand / f"take_{n}.wav"
+        write_silent_wav(wav, duration_ms=100 * n, sample_rate=22050)
+        take_rows.append({"take": n, "path": str(wav.resolve()), "ok": True, "seed": n, "duration_ms": 100 * n})
+    spec = {
+        "slot_type": slot.slot_type,
+        "age_gender": "male, mid-50s",
+        "pitch_timbre": "low pitch, slightly gravelly and dry",
+        "accent_diction": "general American English, crisp diction",
+        "pace_cadence": "slow, measured pace with brief pauses",
+        "emotional_baseline": "calm, steady, and composed",
+        "voice_design_prompt": (
+            "A man in his mid-50s with a low, slightly gravelly voice, general American "
+            "accent, crisp diction, and a slow, measured pace."
+        ),
+        "sample_line": (
+            "We have a great deal of ground to cover before the board meets this afternoon. "
+            "The house was quiet, and the lamps burned low along the hall."
+        ),
+        "rationale": "Low rumbling voice suggests a low gravelly register.",
+    }
+    save_casting(
+        path,
+        {
+            "format": CASTING_FORMAT,
+            "version": CASTING_VERSION,
+            "job_id": job_id,
+            "entity_key": slot.entity_key,
+            "slot_type": slot.slot_type,
+            "slot_slug": slot.slot_slug,
+            "spec": spec,
+            "forge": {"takes": take_rows},
+            "is_user_locked": False,
+        },
+    )
+    return job_id, work, slot, path
+
+
+def _voice_version(work: Path, job_id: str, character_id: str) -> int:
+    conn = connect(work / job_id / "pipeline.db")
+    try:
+        row = conn.execute(
+            """
+            SELECT vp.version FROM voice_profiles vp
+            JOIN voice_assignments va ON va.voice_profile_id = vp.id
+            WHERE va.job_id = ? AND va.character_id = ?
+            """,
+            (job_id, character_id),
+        ).fetchone()
+        return int(row["version"])
+    finally:
+        conn.close()
+
+
+def test_list_cast_reports_slot_stage_and_takes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from smartnarrator.proof.service import list_cast
+
+    job_id, work, slot, _path = _casting_fixture(tmp_path, monkeypatch)
+    narr = next(c for c in list_cast(job_id, work_dir=work) if c["entity_key"] == slot.entity_key)
+    assert narr["slot"]["slug"] == slot.slot_slug
+    assert narr["slot"]["stage"] == "takes_ready"
+    assert narr["beat_count"] == 1
+    cast = narr["casting"]
+    assert cast["validation"] == {"errors": [], "warnings": []}
+    assert [t["take"] for t in cast["takes"]] == [1, 2]
+    assert not any(t["is_current"] for t in cast["takes"])
+
+
+def test_update_casting_spec_validates_and_respects_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from smartnarrator.proof.service import set_casting_lock, update_casting_spec
+
+    job_id, work, slot, path = _casting_fixture(tmp_path, monkeypatch)
+    new_line = (
+        "The ledger does not lie, and neither do I. Bring me the second volume, "
+        "and we will settle this before supper."
+    )
+    out = update_casting_spec(
+        job_id, slot.entity_key, {"sample_line": f"  {new_line}\n "}, work_dir=work
+    )
+    assert out["changed"] is True
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["spec"]["sample_line"] == new_line and doc["edited_at"]
+
+    with pytest.raises(ProofError, match="not saved"):
+        update_casting_spec(job_id, slot.entity_key, {"sample_line": "Hi."}, work_dir=work)
+    with pytest.raises(ProofError, match="empty"):
+        update_casting_spec(job_id, slot.entity_key, {"voice_design_prompt": "  "}, work_dir=work)
+    assert json.loads(path.read_text(encoding="utf-8"))["spec"]["sample_line"] == new_line
+
+    set_casting_lock(job_id, slot.entity_key, True, work_dir=work)
+    assert json.loads(path.read_text(encoding="utf-8"))["is_user_locked"] is True
+    with pytest.raises(ProofError, match="locked"):
+        update_casting_spec(job_id, slot.entity_key, {"sample_line": new_line + " Now."}, work_dir=work)
+    set_casting_lock(job_id, slot.entity_key, False, work_dir=work)
+    assert json.loads(path.read_text(encoding="utf-8"))["is_user_locked"] is False
+
+
+def test_choose_take_copies_neutral_backs_up_and_bumps_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from smartnarrator.proof.service import choose_casting_take, list_cast, set_casting_lock
+
+    job_id, work, slot, path = _casting_fixture(tmp_path, monkeypatch)
+    cand = path.parent / "candidates"
+    neutral = path.parent / "neutral.wav"
+
+    first = choose_casting_take(job_id, slot.entity_key, str(cand / "take_1.wav"), work_dir=work)
+    assert first["take"] == 1 and first["audio_changed"] and first["previous_neutral"] is None
+    assert neutral.read_bytes() == (cand / "take_1.wav").read_bytes()
+    v1 = _voice_version(work, job_id, slot.character_id)
+
+    second = choose_casting_take(job_id, slot.entity_key, str(cand / "take_2.wav"), work_dir=work)
+    assert second["take"] == 2 and second["previous_neutral"]
+    assert Path(second["previous_neutral"]).read_bytes() == (cand / "take_1.wav").read_bytes()
+    assert neutral.read_bytes() == (cand / "take_2.wav").read_bytes()
+    assert _voice_version(work, job_id, slot.character_id) > v1
+    assert json.loads(path.read_text(encoding="utf-8"))["chosen"]["take"] == 2
+
+    narr = next(c for c in list_cast(job_id, work_dir=work) if c["entity_key"] == slot.entity_key)
+    assert narr["slot"]["stage"] == "voice_chosen" and narr["slot"]["primary_in_slot"]
+    assert [t["take"] for t in narr["casting"]["takes"] if t["is_current"]] == [2]
+
+    v2 = _voice_version(work, job_id, slot.character_id)
+    again = choose_casting_take(job_id, slot.entity_key, str(cand / "take_2.wav"), work_dir=work)
+    assert again["audio_changed"] is False
+    assert _voice_version(work, job_id, slot.character_id) == v2
+
+    outside = tmp_path / "evil.wav"
+    write_silent_wav(outside, duration_ms=50, sample_rate=22050)
+    with pytest.raises(ProofError, match="candidates"):
+        choose_casting_take(job_id, slot.entity_key, str(outside), work_dir=work)
+    with pytest.raises(ProofError, match="not found"):
+        choose_casting_take(job_id, slot.entity_key, str(cand / "take_9.wav"), work_dir=work)
+
+    set_casting_lock(job_id, slot.entity_key, True, work_dir=work)
+    with pytest.raises(ProofError, match="locked"):
+        choose_casting_take(job_id, slot.entity_key, str(cand / "take_1.wav"), work_dir=work)
+
+
+def test_casting_endpoints_over_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.parse import quote
+
+    job_id, work, slot, path = _casting_fixture(tmp_path, monkeypatch)
+    server, base = _start_server(job_id, work)
+    try:
+        key = quote(slot.entity_key, safe="")
+        code, data = _call(base, f"/api/cast/{key}/lock", {"locked": True})
+        assert code == 200 and data["locked"] is True
+        code, err = _call(base, f"/api/cast/{key}/spec", {"sample_line": "Too short."})
+        assert code == 400 and "locked" in err["error"]
+        code, _ = _call(base, f"/api/cast/{key}/lock", {"locked": False})
+        code, err = _call(base, f"/api/cast/{key}/spec", {"sample_line": "Too short."})
+        assert code == 400 and "not saved" in err["error"]
+        take = str(path.parent / "candidates" / "take_1.wav")
+        code, data = _call(base, f"/api/cast/{key}/choose-take", {"path": take})
+        assert code == 200 and data["take"] == 1
+        code, err = _call(base, "/api/cast/nobody/lock", {"locked": True})
+        assert code == 400 and "no cast slot" in err["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+
+# ---------------------------------------------------------------------------
+# Proof tab: re-run the director on one beat
+# ---------------------------------------------------------------------------
+
+
+class _FakeDirector:
+    """Stands in for HttpLlmClient: answers the director request it is sent."""
+
+    answer_speaker = "sylvester"
+    requests: list[dict] = []
+
+    def __init__(self, *_a, **_k) -> None:  # noqa: D401
+        pass
+
+    def with_overrides(self, **_k):
+        return self
+
+    def chat(self, *, messages, response_format=None):
+        import json as _json
+
+        from smartnarrator.llm.client import LlmResponse
+
+        request = _json.loads(messages[-1]["content"])
+        type(self).requests.append(request)
+        out = {
+            "resolutions": [
+                {
+                    "span_id": t["span_id"],
+                    "speaker_id": self.answer_speaker,
+                    "confidence": "medium",
+                    "evidence": "answers Jenny's question",
+                    "mood": "curt",
+                    "pace": "fast",
+                    "intensity": "high",
+                    "whisper": False,
+                    "shout": False,
+                    "hesitation": True,
+                }
+                for t in request["targets"]
+            ],
+            "moods": [],
+        }
+        return LlmResponse(content=_json.dumps(out), raw={})
+
+
+def _dialogue_job(tmp_path: Path):
+    from smartnarrator.analysis import registry as reg
+    from smartnarrator.proof.service import _open_job
+
+    cfg = load_config(Path("config.example.yaml"))
+    src = tmp_path / "book.txt"
+    src.write_text(
+        'Chapter 1\n\n"Where were you?" Jenny asked. "Out," said Sylvester, "late."\n',
+        encoding="utf-8",
+    )
+    work = tmp_path / "work"
+    summary = ingest_manuscript(src, config=cfg, work_dir=work)
+    job_id = summary["job_id"]
+    _cfg, _root, conn, logger = _open_job(job_id, work_dir=work)
+    chunk = repos.list_chunks(conn, job_id)[0]
+    source = Path(summary["canonical_text_path"]).read_text(encoding="utf-8")
+    reg.upsert_characters(
+        conn,
+        logger,
+        job_id,
+        [
+            {
+                "entity_key": k,
+                "canonical_name": k.title(),
+                "aliases": [k.title()],
+                "inferred_gender": "unknown",
+                "age_bracket": "unknown",
+                "accent_cues": [],
+                "vocal_traits": [],
+                "speaks_audible_dialogue": True,
+                "voices_chapter_narration": False,
+                "match_prior_id": None,
+            }
+            for k in ("jenny", "sylvester")
+        ],
+    )
+    ids = {
+        r["entity_key"]: r["id"]
+        for r in conn.execute("SELECT id, entity_key FROM characters WHERE job_id = ?", (job_id,))
+    }
+
+    def add(order: int, kind: str, key: str, a: int, b: int) -> str:
+        bid = new_id()
+        conn.execute(
+            """
+            INSERT INTO audio_beats (
+                id, job_id, chapter_id, chunk_id, beat_order, beat_type,
+                speaker_id, speaker_label, start_offset, end_offset, raw_text,
+                tts_ready_text, delivery_notes, pause_after_ms, status,
+                content_hash, proof_ok, is_user_locked
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, 'PENDING', NULL, 0, 0)
+            """,
+            (bid, job_id, chunk["chapter_id"], chunk["id"], order, kind, ids[key], key,
+             a, b, source[a:b], source[a:b]),
+        )
+        return bid
+
+    q1 = source.index('"Where')
+    q2 = source.index('"Out')
+    narration = add(0, "narration", "narrator", q1 + len('"Where were you?"'), q2)
+    target = add(1, "dialogue", "jenny", q2, source.index("late.") + len("late.\""))
+    conn.close()
+    return job_id, work, narration, target
+
+
+def test_redirect_beat_proposes_without_saving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from smartnarrator.proof import director as proof_director
+    from smartnarrator.proof.service import get_beat
+
+    job_id, work, narration, target = _dialogue_job(tmp_path)
+    monkeypatch.setattr(proof_director, "HttpLlmClient", _FakeDirector)
+    _FakeDirector.requests = []
+
+    out = proof_director.redirect_beat(
+        job_id, target, "Sylvester is answering Jenny", work_dir=work
+    )
+    assert out["current"]["speaker_entity_key"] == "jenny"
+    assert out["proposal"] == {
+        "speaker_entity_key": "sylvester",
+        "tenor_mood_tone": "curt",
+        "delivery_notes": {
+            "pace": "fast", "intensity": "high",
+            "whisper": False, "shout": False, "hesitation": True,
+        },
+    }
+    assert out["spans"] and out["spans"][0]["proposed"]["speaker_name"].lower() == "sylvester"
+    assert out["speakers_disagree"] is False and out["note"] == "Sylvester is answering Jenny"
+
+    req = _FakeDirector.requests[0]
+    assert req["note"] == "Sylvester is answering Jenny"
+    assert req["mood_only"] == [] and len(req["targets"]) == len(out["spans"])
+    assert {"sylvester", "jenny", "narrator", "unknown"} <= {c["id"] for c in req["cast"]}
+
+    # A preview never touches the beat.
+    after = get_beat(job_id, target, work_dir=work)
+    assert after["speaker_label"] == "jenny" and not after["tenor_mood_tone"]
+
+    with pytest.raises(ProofError, match="narration"):
+        proof_director.redirect_beat(job_id, narration, work_dir=work)
+    with pytest.raises(ProofError, match="not found"):
+        proof_director.redirect_beat(job_id, "nope", work_dir=work)
+
+
+def test_redirect_beat_rejects_speakers_outside_the_cast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from smartnarrator.proof import director as proof_director
+
+    job_id, work, _narration, target = _dialogue_job(tmp_path)
+    monkeypatch.setattr(proof_director, "HttpLlmClient", _FakeDirector)
+    monkeypatch.setattr(_FakeDirector, "answer_speaker", "bigfoot")
+    with pytest.raises(ProofError, match="director call failed"):
+        proof_director.redirect_beat(job_id, target, work_dir=work)
+
+
+def test_redirect_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from smartnarrator.proof import director as proof_director
+
+    job_id, work, narration, target = _dialogue_job(tmp_path)
+    monkeypatch.setattr(proof_director, "HttpLlmClient", _FakeDirector)
+    monkeypatch.setattr(_FakeDirector, "answer_speaker", "sylvester")
+    server, base = _start_server(job_id, work)
+    try:
+        code, data = _call(base, f"/api/beats/{target}/redirect", {"note": "hi"})
+        assert code == 200 and data["proposal"]["speaker_entity_key"] == "sylvester"
+        code, err = _call(base, f"/api/beats/{narration}/redirect", {})
+        assert code == 400 and "narration" in err["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_redirect_accepts_object_shaped_resolutions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+
+    from smartnarrator.llm.client import LlmResponse
+    from smartnarrator.proof import director as proof_director
+
+    class Sloppy(_FakeDirector):
+        def chat(self, *, messages, response_format=None):
+            request = _json.loads(messages[-1]["content"])
+            body = {
+                "resolutions": {
+                    t["span_id"]: {
+                        "span_id": t["span_id"], "speaker_id": "sylvester", "confidence": "high",
+                        "evidence": "reply", "mood": "dry", "pace": "slow", "intensity": "low",
+                        "whisper": False, "shout": False, "hesitation": False,
+                    }
+                    for t in request["targets"]
+                },
+                "moods": {},
+            }
+            return LlmResponse(content=_json.dumps(body), raw={})
+
+    job_id, work, _n, target = _dialogue_job(tmp_path)
+    monkeypatch.setattr(proof_director, "HttpLlmClient", Sloppy)
+    out = proof_director.redirect_beat(job_id, target, work_dir=work)
+    assert out["proposal"]["speaker_entity_key"] == "sylvester"
