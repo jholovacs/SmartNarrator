@@ -20,6 +20,7 @@ class VoiceParams:
     engine_params: dict[str, Any]
     reference_bank: dict[str, str] | None = None
     is_narrator: bool = False
+    voice_design_prompt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,8 @@ class SynthRequest:
     delivery_notes: dict[str, Any]
     tenor_mood_tone: str
     sample_rate: int
+    # Acting direction (see smartnarrator.acting); engines that cannot act ignore it.
+    acting: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

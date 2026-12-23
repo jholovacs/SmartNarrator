@@ -25,6 +25,10 @@ MAX_NOTE_CHARS = 400
 AUDIT_FILENAME = "director_audit.json"
 DELIVERY_KEYS = ("intensity", "pace", "whisper", "shout", "hesitation")
 APPLY_FIELDS = ("speaker", "mood", "delivery")
+DIRECTOR_RETRY_HINT = (
+    "Put mood, pace, intensity, whisper, shout and hesitation directly on each resolution / mood "
+    "object (not inside a nested 'delivery' object), and add no other keys."
+)
 
 
 def _as_list(value: Any) -> Any:
@@ -45,6 +49,13 @@ def _fill_delivery(item: Any) -> Any:
     if not isinstance(item, dict):
         return item
     filled = {k: v for k, v in item.items() if v is not None}
+    # Models also nest the fields ({"delivery": {"mood": ...}}) or add tags from other passes.
+    nested = filled.pop("delivery", None)
+    if isinstance(nested, dict):
+        for key, value in nested.items():
+            if value is not None:
+                filled.setdefault(key, value)
+    filled.pop("speaker_tags", None)
     filled.setdefault("mood", "neutral")
     for key, default in attr.DEFAULT_DELIVERY.items():
         filled.setdefault(key, default)
@@ -209,6 +220,7 @@ def redirect_beat(job_id: str, beat_id: str, note: str = "", **kwargs: Any) -> d
                 json_mode=dcfg.json_mode,
                 max_retries=dcfg.max_retries,
                 sanitize=normalize_director_output,
+                retry_hint=DIRECTOR_RETRY_HINT,
                 guard=lambda d: reject_unknown_refs(
                     d, target_ids=target_ids, mood_ids=set(), cast_ids=cast_ids
                 ),

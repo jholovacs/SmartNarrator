@@ -245,6 +245,8 @@ def run_director_pass2(
         mood_ids = set(request["mood_only"])
         cast_ids = {c["id"] for c in request["cast"]}
         dcfg = config.llm_for("director")
+        from smartnarrator.proof.director import DIRECTOR_RETRY_HINT, normalize_director_output
+
         try:
             out, raw = schema_call(
                 director_client(client, config),
@@ -253,6 +255,8 @@ def run_director_pass2(
                 schema=attr.director_schema(load_schema("director.schema.json"), request),
                 json_mode=dcfg.json_mode,
                 max_retries=dcfg.max_retries,
+                sanitize=normalize_director_output,
+                retry_hint=DIRECTOR_RETRY_HINT,
                 guard=lambda d: reject_unknown_refs(
                     d, target_ids=target_ids, mood_ids=mood_ids, cast_ids=cast_ids
                 ),

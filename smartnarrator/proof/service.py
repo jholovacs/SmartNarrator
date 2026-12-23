@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from smartnarrator import acting as acting_mod
 from smartnarrator.audio.synth import (
     purge_nonspeech_beats,
     rewind_beats_for_resynth,
@@ -185,6 +186,7 @@ def _beat_dict(
         "tts_ready_text": beat["tts_ready_text"],
         "tenor_mood_tone": beat["tenor_mood_tone"] or "",
         "delivery_notes": delivery,
+        "acting": acting_mod.normalize_acting(beat["acting_json"] if "acting_json" in beat.keys() else ""),
         "pause_after_ms": int(beat["pause_after_ms"] or 0),
         "status": beat["status"],
         "content_hash": beat["content_hash"],
@@ -1541,6 +1543,7 @@ def patch_beat(
     tts_ready_text: str | None = None,
     tenor_mood_tone: str | None = None,
     delivery_notes: dict[str, Any] | None = None,
+    acting: dict[str, Any] | None = None,
     pause_after_ms: int | None = None,
     clear_proof_ok: bool = True,
     **kwargs: Any,
@@ -1590,6 +1593,10 @@ def patch_beat(
         if delivery_notes is not None:
             updates.append("delivery_notes = ?")
             params.append(json.dumps(delivery_notes, ensure_ascii=False))
+        if acting is not None:
+            clean = acting_mod.normalize_acting(acting)
+            updates.append("acting_json = ?")
+            params.append(json.dumps(clean, ensure_ascii=False) if clean else "")
         if pause_after_ms is not None:
             updates.append("pause_after_ms = ?")
             params.append(int(pause_after_ms))
@@ -1618,7 +1625,19 @@ def patch_beat(
         conn.close()
 
 
-def resynth_beat(job_id: str, beat_id: str, **kwargs: Any) -> dict[str, Any]:
+def resynth_beat(
+    job_id: str,
+    beat_id: str,
+    *,
+    prerendered: Path | None = None,
+    proof_ok: bool = False,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """
+    Re-render one beat. With `prerendered` (an engine output already made for the beat's
+    current direction, e.g. an accepted voice-coach take) that file is used instead of
+    calling the engine, and `proof_ok` marks the beat approved.
+    """
     cfg, root, conn, logger = _open_job(job_id, **kwargs)
     try:
         beat = conn.execute(
@@ -1635,6 +1654,8 @@ def resynth_beat(job_id: str, beat_id: str, **kwargs: Any) -> dict[str, Any]:
 
         engine = get_synthesizer(cfg.tts)
         engine_name = getattr(engine, "engine_name", cfg.tts.engine)
+        if prerendered is not None:
+            engine = _Prerendered(engine, Path(prerendered))
         result = synthesize_beat(
             conn,
             logger,
@@ -1649,7 +1670,7 @@ def resynth_beat(job_id: str, beat_id: str, **kwargs: Any) -> dict[str, Any]:
             raise ProofError(result.get("reason") or "synth skipped")
 
         conn.execute(
-            "UPDATE audio_beats SET proof_ok = 0 WHERE id = ?", (beat_id,)
+            "UPDATE audio_beats SET proof_ok = ? WHERE id = ?", (1 if proof_ok else 0, beat_id)
         )
         source = (root / job_id / "source.txt").read_text(encoding="utf-8")
         refreshed = conn.execute(
@@ -1660,6 +1681,28 @@ def resynth_beat(job_id: str, beat_id: str, **kwargs: Any) -> dict[str, Any]:
         return out
     finally:
         conn.close()
+
+
+class _Prerendered:
+    """Engine stand-in that hands back a file rendered earlier for the same request."""
+
+    def __init__(self, engine: Any, path: Path) -> None:
+        self.engine_name = getattr(engine, "engine_name", "")
+        self.performer = getattr(engine, "performer", None)
+        self._path = path
+
+    def synthesize(self, request: Any, dest: Path) -> Any:
+        import shutil
+        import wave
+
+        from smartnarrator.tts.base import SynthResult
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self._path, dest)
+        with wave.open(str(dest), "rb") as wf:
+            rate = wf.getframerate()
+            ms = int(round(wf.getnframes() * 1000 / max(rate, 1)))
+        return SynthResult(wav_path=dest, duration_ms=ms, sample_rate=rate)
 
 
 def mark_proof_ok(
@@ -1958,12 +2001,12 @@ def split_beat(
             INSERT INTO audio_beats (
                 id, job_id, chapter_id, chunk_id, beat_order, beat_type,
                 speaker_id, speaker_label, start_offset, end_offset, raw_text,
-                tts_ready_text, tenor_mood_tone, delivery_notes, pause_after_ms,
+                tts_ready_text, tenor_mood_tone, delivery_notes, acting_json, pause_after_ms,
                 status, content_hash, proof_ok, is_user_locked
             ) VALUES (
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
-                ?, ?, ?, 0,
+                ?, ?, ?, ?, 0,
                 ?, NULL, 0, 1
             )
             """,
@@ -1982,6 +2025,7 @@ def split_beat(
                 right_tts,
                 beat["tenor_mood_tone"] or "",
                 beat["delivery_notes"] or "{}",
+                beat["acting_json"] or "",
                 BeatStatus.APPROVED,
             ),
         )

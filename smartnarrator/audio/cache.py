@@ -63,6 +63,7 @@ def synthesis_content_hash(
     ref_audio_fingerprint: str | None = None,
     emotion_controls: dict[str, Any] | None = None,
     audio_spec: dict[str, Any] | str | None = None,
+    acting: dict[str, Any] | None = None,
 ) -> str:
     """
     SHA-256 over canonical JSON of synthesis inputs.
@@ -96,6 +97,8 @@ def synthesis_content_hash(
         payload["emotion_controls"] = emotion_controls
     if audio_spec is not None:
         payload["audio_spec"] = audio_spec
+    if acting is not None:
+        payload["acting"] = acting
     return input_hash("synth", payload)
 
 

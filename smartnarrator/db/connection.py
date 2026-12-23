@@ -39,6 +39,13 @@ def migrate_db(conn: sqlite3.Connection) -> None:
             "ALTER TABLE audio_beats ADD COLUMN proof_ok INTEGER NOT NULL DEFAULT 0"
         )
 
+    if "acting_json" not in cols:
+        try:
+            conn.execute("ALTER TABLE audio_beats ADD COLUMN acting_json TEXT NOT NULL DEFAULT ''")
+        except sqlite3.OperationalError as exc:  # another thread / process migrated first
+            if "duplicate column" not in str(exc):
+                raise
+
     render_cols = {
         row[1]
         for row in conn.execute("PRAGMA table_info(audio_renders)").fetchall()

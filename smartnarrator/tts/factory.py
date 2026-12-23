@@ -31,7 +31,24 @@ def get_synthesizer(config: TtsConfig) -> Synthesizer:
                 resolved = resolve_model_dir(config.version)
                 model_dir = str(resolved) if resolved else None
 
+        performer = None
+        if config.acting:
+            if not endpoint:
+                raise ValueError("tts.acting needs tts.endpoint (the IndexTTS server)")
+            if not config.acting_endpoint:
+                raise ValueError(
+                    "tts.acting needs a Qwen3-TTS server: set tts.acting_endpoint or voicedesign.endpoint"
+                )
+            from smartnarrator.tts.acting_client import ActingPerformer
+
+            performer = ActingPerformer(
+                qwen_endpoint=config.acting_endpoint,
+                tts_endpoint=endpoint,
+                timeout_s=config.acting_timeout_s,
+            )
+
         return IndexTTS2Synthesizer(
+            performer=performer,
             endpoint=endpoint,
             model_dir=model_dir,
             cfg_path=config.cfg_path,

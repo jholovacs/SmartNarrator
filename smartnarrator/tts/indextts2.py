@@ -159,7 +159,9 @@ class IndexTTS2Synthesizer:
         retry_interval_s: float = 10.0,
         max_chunk_chars: int = 260,
         chunk_gap_ms: int = 140,
+        performer: Any | None = None,
     ) -> None:
+        self.performer = performer  # smartnarrator.tts.acting_client.ActingPerformer
         self.max_chunk_chars = max_chunk_chars
         self.chunk_gap_ms = chunk_gap_ms
         self.endpoint = (endpoint or "").rstrip("/") or None
@@ -178,6 +180,10 @@ class IndexTTS2Synthesizer:
         self._local_tts: Any | None = None
 
     def synthesize(self, request: SynthRequest, dest: Path) -> SynthResult:
+        from smartnarrator.acting import has_direction
+
+        if self.performer is not None and has_direction(request.acting):
+            return self._perform(request, dest)
         bank = request.voice.reference_bank
         if bank is None and isinstance(request.voice.engine_params, dict):
             raw_bank = request.voice.engine_params.get("reference_bank")
@@ -246,6 +252,28 @@ class IndexTTS2Synthesizer:
         if not tmp.is_file() or tmp.stat().st_size < 64:
             raise IndexTTS2Error("IndexTTS produced no audio")
 
+        return self._finish(tmp, dest)
+
+    def _perform(self, request: SynthRequest, dest: Path) -> SynthResult:
+        """Acted path: Qwen3-TTS performs the line, the server converts it to this voice."""
+        ref = request.voice.reference_audio_path
+        if not ref or not Path(ref).is_file():
+            raise IndexTTS2Error(f"reference audio not found: {ref}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".indextts.partial.wav")
+        tmp.unlink(missing_ok=True)
+        warnings = self.performer.perform(
+            text=request.text,
+            acting=request.acting or {},
+            voice_design_prompt=request.voice.voice_design_prompt or "",
+            voice_reference=Path(ref),
+            dest=tmp,
+        )
+        for w in warnings:
+            print(f"[smartnarrator] acting: {w}", file=sys.stderr, flush=True)
+        return self._finish(tmp, dest)
+
+    def _finish(self, tmp: Path, dest: Path) -> SynthResult:
         final = self._maybe_resample(tmp, dest) if self.resample_output else tmp
         if final != dest and final.exists():
             if dest.exists():

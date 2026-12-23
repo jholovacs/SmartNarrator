@@ -16,7 +16,7 @@ DEFAULT_CONFIG_PATHS = (
 
 
 JSON_MODES = ("schema", "json_object", "prompt_only")
-LLM_ROLES = ("default", "analysis", "director", "casting", "normalize", "proof")
+LLM_ROLES = ("default", "analysis", "director", "casting", "normalize", "proof", "acting")
 
 
 def _normalize_endpoints(
@@ -165,6 +165,7 @@ class NormalizeConfig:
 
 
 TRANSFER_MODES = ("auto", "path", "upload")
+LOCAL_VOICEDESIGN_ENDPOINT = "http://127.0.0.1:9881"
 
 
 @dataclass(frozen=True)
@@ -185,6 +186,13 @@ class TtsConfig:
     # of ~300 characters can exhaust memory on the Mac (MPS) TTS server. 0 disables chunking.
     max_chunk_chars: int = 260
     chunk_gap_ms: int = 140
+    # Acted performances: Qwen3-TTS acts beats that carry acting direction, then the IndexTTS
+    # server converts the read into the character's voice and applies word/syllable stress.
+    # acting_endpoint defaults to voicedesign.endpoint, or a VoiceDesign server on this machine
+    # (LOCAL_VOICEDESIGN_ENDPOINT, started by `make serve-engines`) when that is null.
+    acting: bool = False
+    acting_endpoint: str | None = None
+    acting_timeout_s: float = 600.0
 
     def __post_init__(self) -> None:
         if self.transfer not in TRANSFER_MODES:
@@ -310,6 +318,7 @@ class AppConfig:
     llm: LlmConfig = field(default_factory=LlmConfig)
     director: LlmRoleConfig = field(default_factory=LlmRoleConfig)
     proof: LlmRoleConfig = field(default_factory=LlmRoleConfig)
+    acting: LlmRoleConfig = field(default_factory=LlmRoleConfig)
     ingest: IngestConfig = field(default_factory=IngestConfig)
     normalize: NormalizeConfig = field(default_factory=NormalizeConfig)
     tts: TtsConfig = field(default_factory=TtsConfig)
@@ -352,6 +361,8 @@ class AppConfig:
             return _resolve_role_llm(self.llm, role_cfg)
         if role == "proof":
             return _resolve_role_llm(self.llm, self.proof)
+        if role == "acting":
+            return _resolve_role_llm(self.llm, self.acting)
         raise ValueError(f"unknown LLM role {role!r}; expected one of {', '.join(LLM_ROLES)}")
 
     def director_temperature(self) -> float:
@@ -364,6 +375,7 @@ class AppConfig:
             "llm": _redact_llm_dict(self.llm.__dict__),
             "director": _redact_llm_dict(self.director.__dict__),
             "proof": _redact_llm_dict(self.proof.__dict__),
+            "acting": _redact_llm_dict(self.acting.__dict__),
             "ingest": {
                 **{k: v for k, v in self.ingest.__dict__.items() if k != "chapter_heading_patterns"},
                 "chapter_heading_patterns": list(self.ingest.chapter_heading_patterns),
@@ -416,6 +428,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         llm_raw["api_key"] = ""
     director_raw = _section(raw, "director")
     proof_raw = _section(raw, "proof")
+    acting_raw = _section(raw, "acting")
     ingest_raw = _section(raw, "ingest")
     normalize_raw = _section(raw, "normalize")
     tts_raw = _section(raw, "tts")
@@ -477,9 +490,23 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         proof=LlmRoleConfig(
             **{k: proof_raw[k] for k in LlmRoleConfig.__dataclass_fields__ if k in proof_raw}
         ),
+        acting=LlmRoleConfig(
+            **{k: acting_raw[k] for k in LlmRoleConfig.__dataclass_fields__ if k in acting_raw}
+        ),
         ingest=ingest,
         normalize=normalize,
-        tts=TtsConfig(**{k: tts_raw[k] for k in TtsConfig.__dataclass_fields__ if k in tts_raw}),
+        tts=TtsConfig(
+            **{
+                k: v
+                for k, v in {
+                    **tts_raw,
+                    "acting_endpoint": tts_raw.get("acting_endpoint")
+                    or voicedesign_raw.get("endpoint")
+                    or LOCAL_VOICEDESIGN_ENDPOINT,
+                }.items()
+                if k in TtsConfig.__dataclass_fields__
+            }
+        ),
         mastering=MasteringConfig(
             **{k: mastering_raw[k] for k in MasteringConfig.__dataclass_fields__ if k in mastering_raw}
         ),

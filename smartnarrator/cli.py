@@ -262,6 +262,22 @@ def _cmd_director_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_direct_acting(args: argparse.Namespace) -> int:
+    from smartnarrator.proof.acting_director import direct_job
+
+    summary = direct_job(
+        args.job_id,
+        workers=args.workers,
+        redo=args.redo,
+        limit=args.limit,
+        narration=args.narration,
+        config_path=args.config,
+        work_dir=args.work_dir,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+    return 0
+
+
 def _cmd_trim_beats(args: argparse.Namespace) -> int:
     from smartnarrator.proof.service import trim_beats
 
@@ -289,37 +305,39 @@ def _cmd_split_long_beats(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_voicedesign_serve(args: argparse.Namespace) -> int:
+def _voicedesign_launch(host: str, port: int, device: str) -> tuple[list[str], Path, dict[str, str]] | str:
+    """Command, working dir and env for the VoiceDesign server; an error message if not installed."""
     import os
     import shutil
-    import subprocess
 
     from smartnarrator.voices.forge import VENDOR_QWEN_TTS, is_qwen_tts_installed
 
     if not is_qwen_tts_installed():
-        print(
-            f"qwen-tts venv not found at {VENDOR_QWEN_TTS}. "
-            "Run: uv run smartnarrator qwen-tts-setup --download-model",
-            file=sys.stderr,
-        )
-        return 1
+        return f"qwen-tts venv not found at {VENDOR_QWEN_TTS}. Run: make setup-qwen-tts QWEN_TTS_ARGS=--download-model"
     uv = shutil.which("uv")
     if not uv:
-        print("uv not found on PATH", file=sys.stderr)
-        return 1
+        return "uv not found on PATH"
     server = Path(__file__).resolve().parent.parent / "tools" / "qwen_voicedesign_server.py"
-    cmd = [
-        uv, "run", "python", str(server),
-        "--host", args.host, "--port", str(args.port), "--device", args.device,
-    ]
+    cmd = [uv, "run", "python", str(server), "--host", host, "--port", str(port), "--device", device]
+    env = os.environ.copy()
+    env.pop("VIRTUAL_ENV", None)
+    return cmd, VENDOR_QWEN_TTS.resolve(), env
+
+
+def _cmd_voicedesign_serve(args: argparse.Namespace) -> int:
+    import subprocess
+
+    launch = _voicedesign_launch(args.host, args.port, args.device)
+    if isinstance(launch, str):
+        print(launch, file=sys.stderr)
+        return 1
+    cmd, cwd, env = launch
     print(
         f"[smartnarrator] starting VoiceDesign server via vendor venv (http://{args.host}:{args.port})…",
         file=sys.stderr,
         flush=True,
     )
-    env = os.environ.copy()
-    env.pop("VIRTUAL_ENV", None)
-    return subprocess.call(cmd, cwd=str(VENDOR_QWEN_TTS.resolve()), env=env)
+    return subprocess.call(cmd, cwd=str(cwd), env=env)
 
 
 def _cmd_proof(args: argparse.Namespace) -> int:
@@ -348,13 +366,15 @@ def _cmd_indextts_setup(args: argparse.Namespace) -> int:
         cmd.extend(["--download-model", args.download_model])
     if args.no_extras:
         cmd.append("--no-extras")
+    if args.whisper_model:
+        cmd += ["--whisper-model", args.whisper_model]
     return subprocess.call(cmd)
 
 
-def _cmd_indextts_serve(args: argparse.Namespace) -> int:
+def _indextts_launch(args: argparse.Namespace) -> tuple[list[str], Path, dict[str, str]] | str:
+    """Command, working dir and env for the IndexTTS server; an error message if not installed."""
     import os
     import shutil
-    import subprocess
 
     from smartnarrator.tts.paths import (
         DEFAULT_SERVER_SCRIPT,
@@ -362,47 +382,115 @@ def _cmd_indextts_serve(args: argparse.Namespace) -> int:
         is_vendored,
     )
 
-    root = Path(args.root) if args.root else indextts_root()
-    if args.root is None and not is_vendored():
-        print(
-            f"IndexTTS not found at {root}. Run: uv run smartnarrator indextts-setup",
-            file=sys.stderr,
-        )
-        return 1
+    root = Path(args.root) if getattr(args, "root", None) else indextts_root()
+    if not getattr(args, "root", None) and not is_vendored():
+        return f"IndexTTS not found at {root}. Run: make setup-indextts INDEXTTS_ARGS=\"--download-model 2.5\""
     if not root.is_dir():
-        print(f"IndexTTS root not found: {root}", file=sys.stderr)
-        return 1
-
+        return f"IndexTTS root not found: {root}"
     uv = shutil.which("uv")
     if not uv:
-        print("uv not found on PATH", file=sys.stderr)
-        return 1
-
-    server = DEFAULT_SERVER_SCRIPT
+        return "uv not found on PATH"
     cmd = [
-        uv,
-        "run",
-        "python",
-        str(server.resolve()),
-        "--root",
-        str(root.resolve()),
-        "--host",
-        args.host,
-        "--port",
-        str(args.port),
-        "--version",
-        args.version,
+        uv, "run", "python", str(DEFAULT_SERVER_SCRIPT.resolve()),
+        "--root", str(root.resolve()),
+        "--host", args.host,
+        "--port", str(args.tts_port if hasattr(args, "tts_port") else args.port),
+        "--version", getattr(args, "version", "auto"),
+        "--device", args.device,
     ]
-    if args.allow_paths:
+    if getattr(args, "allow_paths", False):
         cmd.append("--allow-paths")
+    if args.full_precision:
+        cmd.append("--full-precision")
+    if args.whisper_model:
+        cmd += ["--whisper-model", args.whisper_model]
+    return cmd, root.resolve(), os.environ.copy()
+
+
+def _cmd_indextts_serve(args: argparse.Namespace) -> int:
+    import subprocess
+
+    launch = _indextts_launch(args)
+    if isinstance(launch, str):
+        print(launch, file=sys.stderr)
+        return 1
+    cmd, cwd, env = launch
     print(
         f"[smartnarrator] starting IndexTTS server via vendor venv "
         f"(http://{args.host}:{args.port})…",
         file=sys.stderr,
         flush=True,
     )
-    env = os.environ.copy()
-    return subprocess.call(cmd, cwd=str(root.resolve()), env=env)
+    return subprocess.call(cmd, cwd=str(cwd), env=env)
+
+
+def _cmd_engines_serve(args: argparse.Namespace) -> int:
+    """Run the IndexTTS and VoiceDesign servers together (one machine does everything)."""
+    import subprocess
+    import time
+
+    specs = [("IndexTTS", _indextts_launch(args), args.tts_port)]
+    if not args.no_voicedesign:
+        specs.append(
+            ("VoiceDesign", _voicedesign_launch(args.host, args.voicedesign_port, args.voicedesign_device), args.voicedesign_port)
+        )
+    errors = [f"{name}: {launch}" for name, launch, _ in specs if isinstance(launch, str)]
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        return 1
+    import os
+    import signal
+
+    def stop_tree(proc: subprocess.Popen[bytes]) -> None:
+        # `uv run` starts the server as a child process; stopping only uv would orphan it.
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.call(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    procs: list[tuple[str, subprocess.Popen[bytes]]] = []
+    for name, (cmd, cwd, env), port in specs:  # type: ignore[misc]
+        print(f"[smartnarrator] starting {name} on http://{args.host}:{port}…", file=sys.stderr, flush=True)
+        procs.append(
+            (name, subprocess.Popen(cmd, cwd=str(cwd), env=env, start_new_session=os.name != "nt"))
+        )
+    print("[smartnarrator] both servers starting; Ctrl+C stops them.", file=sys.stderr, flush=True)
+    code = 0
+    try:
+        while True:
+            for name, proc in procs:
+                rc = proc.poll()
+                if rc is not None:
+                    print(f"[smartnarrator] {name} server exited ({rc}); stopping the other.", file=sys.stderr)
+                    code = rc or 1
+                    raise KeyboardInterrupt
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for _name, proc in procs:
+            stop_tree(proc)
+        for _name, proc in procs:
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return code
+
+
+def _engine_device_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--device", default="auto", help="IndexTTS device: auto (CUDA, else Apple MPS, else CPU) | cuda:0 | mps | cpu")
+    p.add_argument("--full-precision", action="store_true", help="IndexTTS in float32 instead of half precision")
+    p.add_argument(
+        "--whisper-model",
+        default="",
+        help="Speech-to-text model for voice commands (default openai/whisper-large-v3-turbo)",
+    )
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -791,6 +879,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="none",
     )
     setup_p.add_argument("--no-extras", action="store_true")
+    setup_p.add_argument("--whisper-model", default="", help="Speech-to-text model to download (none skips)")
     setup_p.set_defaults(func=_cmd_indextts_setup)
 
     serve_p = sub.add_parser(
@@ -816,7 +905,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Accept file paths from clients when bound to a network address "
         "(only with a filesystem shared between trusted machines)",
     )
+    _engine_device_args(serve_p)
     serve_p.set_defaults(func=_cmd_indextts_serve)
+
+    engines_p = sub.add_parser(
+        "engines-serve",
+        help="Run the IndexTTS and VoiceDesign servers together on this machine (Ctrl+C stops both)",
+    )
+    engines_p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to accept LAN clients")
+    engines_p.add_argument("--tts-port", type=int, default=9880)
+    engines_p.add_argument("--voicedesign-port", type=int, default=9881)
+    engines_p.add_argument("--version", default="auto", choices=["auto", "2", "2.5"])
+    engines_p.add_argument("--voicedesign-device", default="auto", help="auto | cuda:0 | mps | cpu")
+    engines_p.add_argument(
+        "--no-voicedesign", action="store_true", help="Only IndexTTS (no AI casting or acting)"
+    )
+    _engine_device_args(engines_p)
+    engines_p.set_defaults(func=_cmd_engines_serve)
 
     vserve_p = sub.add_parser(
         "voicedesign-serve",
@@ -837,6 +942,22 @@ def build_parser() -> argparse.ArgumentParser:
     audit_p.add_argument("--limit", type=int, default=0, help="Stop after N dialogue beats")
     audit_p.add_argument("--work-dir", type=Path, default=None)
     audit_p.set_defaults(func=_cmd_director_audit)
+
+    acting_p = sub.add_parser(
+        "direct-acting",
+        help="Have the acting coach write a performance note and stress marks for dialogue (and narration) beats",
+    )
+    acting_p.add_argument("job_id", help="Project job_id")
+    acting_p.add_argument("--workers", type=int, default=2, help="Concurrent LLM requests")
+    acting_p.add_argument("--redo", action="store_true", help="Also redo beats that already have direction")
+    acting_p.add_argument("--limit", type=int, default=0, help="Stop after N beats")
+    acting_p.add_argument(
+        "--narration",
+        action="store_true",
+        help="Also coach narration (left calm and plain unless the scene is dramatic)",
+    )
+    acting_p.add_argument("--work-dir", type=Path, default=None)
+    acting_p.set_defaults(func=_cmd_direct_acting)
 
     trim_p = sub.add_parser(
         "trim-beats",

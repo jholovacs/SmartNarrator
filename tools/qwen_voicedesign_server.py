@@ -68,6 +68,7 @@ def _load(model_id: str, device: str, dtype: str, attn: str) -> None:
         STATE["model"] = load_model(model_id, STATE["device"], dtype, attn)
         STATE["loaded_sec"] = round(time.monotonic() - t0, 1)
         STATE["ready"] = True
+        _log(f"VoiceDesign ready on {STATE['device']} in {STATE['loaded_sec']}s")
     except Exception as exc:  # noqa: BLE001
         STATE["error"] = str(exc)
         traceback.print_exc()

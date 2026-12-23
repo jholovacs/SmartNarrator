@@ -179,6 +179,33 @@
         <input id="pauseAfter" type="number" min="0" step="10" value="0" />
       </label>
 
+      <h2>Acting</h2>
+      <p class="hint">How a human actor would play this line: subtext and pitch shape in the note, and the exact words that carry the stress. Used when <code>tts.acting</code> is on; the line is acted by Qwen3-TTS, then converted into the character's voice. Re-synth to hear changes.</p>
+      <label>Performance note
+        <textarea id="actNote" rows="3" maxlength="600" placeholder="e.g. Bitter, tired resignation. Low, flat pitch; the ending falls like a sigh, not a rising question."></textarea>
+      </label>
+      <div id="actMarks" class="act-marks"></div>
+      <div class="row">
+        <button type="button" id="btnActAddMark" title="Mark a word or syllable that carries stress">+ Stress mark</button>
+        <button type="button" id="btnActAsk" title="Ask the acting coach (LLM) to write the note and marks for this line">Ask coach</button>
+        <button type="button" id="btnActClear">Clear</button>
+      </div>
+      <div class="row act-take">
+        <span class="hint">Take <strong id="actTakeNum">1</strong></span>
+        <button type="button" id="btnActPrevTake" title="Previous read of the same direction">&larr;</button>
+        <button type="button" id="btnActNextTake" title="Another read of the same direction (the acting model's random seed changes)">New take &rarr;</button>
+      </div>
+      <p id="actSourceRow" class="hint" hidden>Performed from your recording.
+        <button type="button" id="btnActDropSource" title="Stop using your recording; the acting model performs the note again">Use the acted read instead</button>
+      </p>
+      <div class="row act-voice">
+        <button type="button" id="btnActTalk" title="Record yourself telling the director what to change (e.g. &quot;angrier, and hit 'me' harder&quot;); the direction is revised and the line re-synthesized. Click again to stop.">Talk to director</button>
+        <button type="button" id="btnActSimulate" title="Record yourself reading the line the way it should sound; you get the acting model's imitation and your read in the character's voice to pick from. Click again to stop.">Read it yourself</button>
+        <span id="actRecState" class="hint"></span>
+      </div>
+      <div id="actTakes" class="act-takes" hidden></div>
+      <p id="actStatus" class="hint"></p>
+
       <p class="hint">Speaker, mood, delivery, and TTS text auto-save. Re-synth still needed to hear audio changes.</p>
       <div class="row">
         <button type="button" id="btnSave">Save now</button>
@@ -382,8 +409,11 @@
         <p id="pipelineProjectLabel" class="finish-stat">&mdash;</p>
         <div class="row">
           <button type="button" id="btnTaskResume" data-action="resume" title="smartnarrator resume JOB">Resume analysis</button>
+          <button type="button" id="btnTaskActing" data-action="direct-acting" title="smartnarrator direct-acting JOB (beats the acting coach has not looked at yet)">Direct acting</button>
           <button type="button" id="btnTaskAudit" data-action="director-audit" title="smartnarrator director-audit JOB">Audit director</button>
           <label class="check"><input type="checkbox" id="auditRedo" /> redo audit</label>
+          <label class="check"><input type="checkbox" id="actingRedo" /> redo acting</label>
+          <label class="check" title="Narration stays calm and plain unless the scene is dramatic"><input type="checkbox" id="actingNarration" /> include narration</label>
           <button type="button" id="btnTaskCast" data-action="cast-voices" title="smartnarrator cast-voices --job JOB">Cast voices</button>
           <label class="check"><input type="checkbox" id="castDryRun" checked /> dry run</label>
           <button type="button" id="btnTaskSynth" data-action="synth" title="smartnarrator synth JOB (only beats without current audio)">Synthesize</button>

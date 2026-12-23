@@ -891,6 +891,243 @@
     };
   }
 
+  // ---- Acting direction (performance note + stress marks + take) ----
+
+  const STRESS_KINDS = {
+    stress: "firm emphasis on a word",
+    rise: "pitch lifts on the word (incredulous “me?”)",
+    drop: "pitch falls on the word, with more energy (accusing “you”)",
+    punch: "hard, forceful emphasis; next word pulled down (use “part” for one syllable)",
+    drain: "energy and pitch run out across the span (defeat)",
+    collapse: "a stronger drain, nearly fades out",
+  };
+
+  function addMarkRow(mark = {}) {
+    const row = document.createElement("div");
+    row.className = "act-mark";
+    const kinds = Object.entries(STRESS_KINDS)
+      .map(([k, h]) => `<option value="${k}" title="${escapeAttr(h)}"${k === (mark.kind || "stress") ? " selected" : ""}>${k}</option>`)
+      .join("");
+    row.innerHTML = `
+      <select data-m="kind">${kinds}</select>
+      <input type="text" data-m="span" placeholder="word or phrase" value="${escapeAttr(mark.span || "")}" />
+      <input type="text" data-m="part" class="act-part" placeholder="syllable" title="Leading letters when only one syllable is stressed, e.g. def" value="${escapeAttr(mark.part || "")}" />
+      <input type="number" data-m="occurrence" class="act-occ" min="1" step="1" title="Which occurrence of the span (1 = first)" value="${Number(mark.occurrence || 0) + 1}" />
+      <button type="button" class="icon-btn" data-m="remove" title="Remove this mark" aria-label="Remove this mark">&times;</button>`;
+    row.addEventListener("input", () => scheduleAutosave(700));
+    row.addEventListener("change", () => scheduleAutosave(300));
+    row.querySelector('[data-m="remove"]').onclick = () => {
+      row.remove();
+      scheduleAutosave(200);
+    };
+    $("actMarks").appendChild(row);
+  }
+
+  function writeActingControls(acting) {
+    const a = acting || {};
+    $("actNote").value = a.note || "";
+    $("actMarks").innerHTML = "";
+    for (const m of a.stress || []) addMarkRow(m);
+    state.actTake = Number(a.take || 0);
+    state.actCoached = Boolean(a.coached);
+    state.actSource = a.source || "";
+    $("actSourceRow").hidden = !state.actSource;
+    $("actTakeNum").textContent = String(state.actTake + 1);
+    $("actStatus").textContent = "";
+  }
+
+  function readActing() {
+    const stress = [];
+    for (const row of $("actMarks").querySelectorAll(".act-mark")) {
+      const span = row.querySelector('[data-m="span"]').value.trim();
+      if (!span) continue;
+      const mark = { span, kind: row.querySelector('[data-m="kind"]').value };
+      const part = row.querySelector('[data-m="part"]').value.trim();
+      if (part) mark.part = part;
+      const occ = Math.max(1, Number(row.querySelector('[data-m="occurrence"]').value || 1));
+      if (occ > 1) mark.occurrence = occ - 1;
+      stress.push(mark);
+    }
+    const note = $("actNote").value.trim();
+    const out = note || stress.length || state.actSource ? { note, stress } : {};
+    if (state.actSource) out.source = state.actSource;
+    if (state.actTake) out.take = Number(state.actTake);
+    if (state.actCoached) out.coached = true;
+    return out;
+  }
+
+  async function askActingCoach() {
+    const beat = currentBeat();
+    if (!beat) return;
+    await flushAutosave();
+    $("actStatus").textContent = "Asking the acting coach…";
+    const data = await api(`/api/beats/${beat.id}/acting-suggest`, {
+      method: "POST",
+      body: JSON.stringify({ hint: $("dirNote").value || "" }),
+    });
+    state.suppressAutosave = true;
+    writeActingControls({ ...(data.proposal || {}), take: state.actTake, coached: true });
+    state.suppressAutosave = false;
+    const dropped = data.dropped_marks?.length ? ` Ignored marks not found in the line: ${data.dropped_marks.join(", ")}.` : "";
+    $("actStatus").textContent = data.proposal?.note || data.proposal?.stress?.length
+      ? `${data.reading ? `Coach's reading: ${data.reading} ` : ""}${dropped} Edit if you like, then Re-synth.`.trim()
+      : beat.beat_type === "narration"
+        ? "The coach would read this narration plainly (calm and neutral)."
+        : "The coach saw nothing in this line that needs special direction.";
+    scheduleAutosave(100);
+  }
+
+  // Voice commands: record in the browser, send 24 kHz mono PCM16 WAV.
+  async function startRecording(mode) {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+    const recorder = new MediaRecorder(stream);
+    const chunks = [];
+    recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    recorder.start();
+    state.rec = { mode, stream, recorder, chunks };
+    const btn = $(mode === "talk" ? "btnActTalk" : "btnActSimulate");
+    btn.classList.add("recording");
+    btn.textContent = "Stop and send";
+    $("actRecState").textContent = mode === "talk" ? "Listening: say what to change…" : "Recording: read the line…";
+  }
+
+  async function stopRecording() {
+    const rec = state.rec;
+    state.rec = null;
+    $("btnActTalk").textContent = "Talk to director";
+    $("btnActSimulate").textContent = "Read it yourself";
+    $("btnActTalk").classList.remove("recording");
+    $("btnActSimulate").classList.remove("recording");
+    $("actRecState").textContent = "";
+    const done = new Promise((resolve) => (rec.recorder.onstop = resolve));
+    rec.recorder.stop();
+    await done;
+    rec.stream.getTracks().forEach((t) => t.stop());
+    const blob = new Blob(rec.chunks, { type: rec.recorder.mimeType });
+    return { mode: rec.mode, wavB64: await blobToWavB64(blob) };
+  }
+
+  async function blobToWavB64(blob, rate = 24000) {
+    const ctx = new AudioContext();
+    const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+    ctx.close();
+    const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * rate), rate);
+    const src = off.createBufferSource();
+    src.buffer = decoded;
+    src.connect(off.destination);
+    src.start();
+    const mono = (await off.startRendering()).getChannelData(0);
+    const buf = new ArrayBuffer(44 + mono.length * 2);
+    const v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, "RIFF");
+    v.setUint32(4, 36 + mono.length * 2, true);
+    str(8, "WAVEfmt ");
+    v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true);
+    v.setUint32(28, rate * 2, true);
+    v.setUint16(32, 2, true);
+    v.setUint16(34, 16, true);
+    str(36, "data");
+    v.setUint32(40, mono.length * 2, true);
+    for (let i = 0; i < mono.length; i++) {
+      v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, mono[i])) * 0x7fff, true);
+    }
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  async function toggleVoice(mode) {
+    if (!state.rec) {
+      if (state.busy) return;
+      $("actTakes").hidden = true;
+      await startRecording(mode);
+      return;
+    }
+    const { mode: recMode, wavB64 } = await stopRecording();
+    if (recMode === "talk") {
+      await withBusy(() => talkToDirector(wavB64), {
+        title: "The director is listening…",
+        detail: "Transcribing your instruction, revising the direction, then re-synthesizing the line.",
+      });
+    } else {
+      await withBusy(() => simulateReading(wavB64), {
+        title: "Studying your read…",
+        detail: "Measuring your pitch and timing, writing matching direction, then rendering two takes.",
+      });
+    }
+  }
+
+  async function talkToDirector(wavB64) {
+    const beat = currentBeat();
+    if (!beat) return;
+    const data = await api(`/api/beats/${beat.id}/acting-voice`, {
+      method: "POST",
+      body: JSON.stringify({ audio_b64: wavB64 }),
+    });
+    state.suppressAutosave = true;
+    writeActingControls({ ...(data.proposal || {}), take: state.actTake, coached: true });
+    state.suppressAutosave = false;
+    await savePatch({ quiet: true });
+    const res = await api(`/api/beats/${beat.id}/resynth`, { method: "POST", body: "{}" });
+    replaceBeat(res.beat);
+    render();
+    $("actStatus").textContent = `Heard: “${data.transcript}”. ${data.reading ? `Coach's reading: ${data.reading}` : ""}`.trim();
+    player.play().catch(() => {});
+  }
+
+  async function simulateReading(wavB64) {
+    const beat = currentBeat();
+    if (!beat) return;
+    const data = await api(`/api/beats/${beat.id}/acting-simulate`, {
+      method: "POST",
+      body: JSON.stringify({ audio_b64: wavB64 }),
+    });
+    const stamp = Date.now();
+    const labels = { recording: "Your recording", acted: "Acted", yours: "Your read, in voice" };
+    const rows = ["acted", "yours", "recording"].map((name) => {
+      const take = data.takes?.[name];
+      if (take?.error) {
+        return `<div class="act-cand"><span>${labels[name]}</span><span class="hint">failed: ${escapeHtml(take.error)}</span><span></span></div>`;
+      }
+      const accept = name === "recording" ? "<span></span>"
+        : `<button type="button" data-accept="${name}" title="Use this take for the line (approved) and keep its direction">Accept</button>`;
+      return `<div class="act-cand"><span>${labels[name]}</span>
+        <audio controls preload="auto" src="/api/beats/${beat.id}/takes/${name}.wav?t=${stamp}"></audio>${accept}</div>`;
+    });
+    const box = $("actTakes");
+    box.innerHTML = rows.join("");
+    box.hidden = false;
+    for (const btn of box.querySelectorAll("[data-accept]")) {
+      btn.onclick = () =>
+        withBusy(() => acceptTake(beat.id, btn.dataset.accept), { title: "Accepting take…" });
+    }
+    const note = data.proposal?.note ? ` Derived note: ${data.proposal.note}` : "";
+    $("actStatus").textContent = `What I heard: ${(data.cues || []).join("; ") || "an even read"}.${note}`;
+    box.querySelector("audio")?.play().catch(() => {});
+  }
+
+  async function acceptTake(beatId, name) {
+    const data = await api(`/api/beats/${beatId}/acting-accept`, {
+      method: "POST",
+      body: JSON.stringify({ take: name }),
+    });
+    replaceBeat(data.beat);
+    render();
+    $("actTakes").hidden = true;
+    $("actStatus").textContent = name === "yours"
+      ? "Accepted your read in the character's voice; the line is approved."
+      : "Accepted the acted take; the line is approved and its direction updated.";
+  }
+
   function writeDeliveryControls(delivery) {
     state.syncingDelivery = true;
     const d = delivery || {};
@@ -952,6 +1189,7 @@
     $("ttsText").value = beat.tts_ready_text ?? beat.raw_text ?? "";
     $("moodInput").value = beat.tenor_mood_tone || "";
     writeDeliveryControls(beat.delivery_notes || {});
+    writeActingControls(beat.acting || {});
     $("pauseAfter").value = String(beat.pause_after_ms ?? 0);
     if (beat.speaker?.entity_key) $("speakerSelect").value = beat.speaker.entity_key;
     const bust = beat.content_hash || Date.now();
@@ -1653,6 +1891,7 @@
     for (const id of [
       "btnTaskResume",
       "btnTaskAudit",
+      "btnTaskActing",
       "btnTaskCast",
       "btnTaskSynth",
       "btnTaskResynthAll",
@@ -2268,6 +2507,7 @@
         tts_ready_text: $("ttsText").value,
         tenor_mood_tone: $("moodInput").value,
         delivery_notes: delivery,
+        acting: readActing(),
         pause_after_ms: Number($("pauseAfter").value || 0),
       }),
     });
@@ -2723,6 +2963,8 @@
   const taskButtons = {
     btnTaskResume: () => startTask("resume"),
     btnTaskAudit: () => startTask("director-audit", { redo: $("auditRedo").checked }),
+    btnTaskActing: () =>
+      startTask("direct-acting", { redo: $("actingRedo").checked, narration: $("actingNarration").checked }),
     btnTaskCast: () => startTask("cast-voices", { dry_run: $("castDryRun").checked }),
     btnTaskSynth: async () => {
       if (await confirmDirectorReviewed("Synthesis")) await startTask("synth");
@@ -2999,6 +3241,35 @@
   $("ttsText").addEventListener("input", () => scheduleAutosave(700));
   $("ttsText").addEventListener("blur", () => scheduleAutosave(100));
   $("pauseAfter").addEventListener("change", () => scheduleAutosave(200));
+  $("actNote").addEventListener("input", () => scheduleAutosave(900));
+  $("actNote").addEventListener("blur", () => scheduleAutosave(100));
+  $("btnActAddMark").onclick = () => addMarkRow();
+  $("btnActAsk").onclick = () =>
+    withBusy(askActingCoach, {
+      title: "Asking the acting coach…",
+      detail: "The LLM is reading the scene and writing a performance note.",
+    }).catch((err) => ($("actStatus").textContent = String(err.message || err)));
+  $("btnActClear").onclick = () => {
+    state.suppressAutosave = true;
+    writeActingControls({ take: 0, coached: state.actCoached, source: "" });
+    state.suppressAutosave = false;
+    scheduleAutosave(100);
+  };
+  const stepTake = (d) => {
+    state.actTake = Math.max(0, Number(state.actTake || 0) + d);
+    $("actTakeNum").textContent = String(state.actTake + 1);
+    scheduleAutosave(100);
+  };
+  const voiceErr = (err) => ($("actStatus").textContent = String(err.message || err));
+  $("btnActTalk").onclick = () => toggleVoice("talk").catch(voiceErr);
+  $("btnActSimulate").onclick = () => toggleVoice("simulate").catch(voiceErr);
+  $("btnActDropSource").onclick = () => {
+    state.actSource = "";
+    $("actSourceRow").hidden = true;
+    scheduleAutosave(100);
+  };
+  $("btnActPrevTake").onclick = () => stepTake(-1);
+  $("btnActNextTake").onclick = () => stepTake(1);
 
   $("btnPrev").onclick = () => goVis(-1);
   $("btnNext").onclick = () => goVis(1);

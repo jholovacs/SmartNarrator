@@ -18,7 +18,7 @@ from typing import Any, Callable
 from smartnarrator.ids import new_id
 from smartnarrator.log import utc_now
 
-ACTIONS = ("ingest", "resume", "cast-voices", "synth", "master", "director-audit")
+ACTIONS = ("ingest", "resume", "cast-voices", "synth", "master", "director-audit", "direct-acting")
 INGEST_SUFFIXES = (".txt", ".md", ".epub")
 _TAIL_MAX = 4000
 _JOB_ID_RE = re.compile(r'"job_id"\s*:\s*"([^"]+)"')
@@ -30,6 +30,7 @@ _PREFIX_RE = re.compile(r"^\[smartnarrator\]\s*", re.I)
 _AUDIT_INIT_RE = re.compile(r"director-audit\s+—\s+(\d+)/(\d+)\s+beats\s+\((\d+)\s+cached", re.I)
 _AUDIT_STEP_RE = re.compile(r"director-audit\s+—\s+beat\s+(\d+)/(\d+)", re.I)
 _CHUNK_RE = re.compile(r"Pass\s+(1|2)\s+(starting|done|FAILED)\s+—\s+chunk\s+(\d+)/(\d+)", re.I)
+_ACTING_RE = re.compile(r"direct-acting\s+—\s+beat\s+(\d+)/(\d+)", re.I)
 _SYNTH_RE = re.compile(r"synth\s+—\s+beat\s+(\d+)/(\d+)", re.I)
 _MASTER_RE = re.compile(r"master\s+—\s+chapter\s+(\d+)/(\d+)", re.I)
 _CAST_RE = re.compile(r"casting\s+—\s+slot\s+(\d+)/(\d+)", re.I)
@@ -181,6 +182,7 @@ def parse_task_progress(
                 done_f = float(current)
             continue
         for pat, pat_unit, finished_step in (
+            (_ACTING_RE, "beats", False),
             (_SYNTH_RE, "beats", False),
             (_MASTER_RE, "chapters", False),
             (_CAST_RE, "slots", False),
@@ -317,6 +319,14 @@ class CliTaskRunner:
                     argv.append("--dry-run")
                 if opts.get("recompile"):
                     argv.append("--recompile")
+            elif action == "direct-acting":
+                argv += ["direct-acting", job_id]
+                if opts.get("redo"):
+                    argv.append("--redo")
+                if opts.get("narration"):
+                    argv.append("--narration")
+                if opts.get("workers"):
+                    argv += ["--workers", str(int(opts["workers"]))]
             elif action == "director-audit":
                 argv += ["director-audit", job_id]
                 if opts.get("redo"):

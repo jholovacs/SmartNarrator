@@ -105,6 +105,30 @@ Each beat needs the right **speaker**, **mood** and **delivery**, because those 
 - **Mood / tone**: free text such as *calm*, *tense* or *amused*. It picks the matching mood clip for the voice and steers the emotion.
 - **Delivery**: *Pace* (slow, moderate, fast), *Intensity* (low, medium, high), and *Whisper*, *Shout* and *Hesitation* toggles.
 
+### Acting direction (optional, for natural inflection)
+
+Mood and delivery tags only colour a voice. They cannot make a resigned question *fall* instead of rise, or put the weight on the right syllable. Acting direction can. Per dialogue beat it holds:
+
+- a **performance note**: the subtext and the pitch shape, in plain words ("bitter, tired resignation; flat and low, the ending falls like a sigh");
+- **stress marks**: the exact word, phrase or syllable that carries weight, and how: `stress`, `rise`, `drop` (capitalized for the acting model only), or `punch`, `drain`, `collapse` (also reshape loudness, pitch and length on that word in the finished audio);
+- a **take**: another random read of the same direction. A take you like always re-renders the same way.
+
+A beat with direction is acted by Qwen3-TTS from the note, converted into the character's voice, and the marks are applied. Beats without direction render as before. Turn it on with `tts.acting: true` (needs the VoiceDesign server, and the IndexTTS server updated and restarted so it has `/perform`).
+
+1. Pipeline tab → **Direct acting**: the acting coach (an LLM; set `acting.model_name` to your strongest model) reads each dialogue line in its scene and writes the note and marks. Lines that already have direction are skipped unless you tick *redo acting*.
+2. Proof tab → **Acting**: edit the note and marks, **Ask coach** for one line (the Hint box above it is passed along), step **Take** if the read is wrong, then **Re-synth**.
+
+Narration can be coached too (tick *include narration*, or **Ask coach** on a narration beat). The narrator is biased hard toward calm and neutral: the coach rates how dramatic each moment is (0 ordinary to 3 a story peak) and only lines rated 2 or more get direction, always understated (quieter, slower, a held pause, a falling ending; never performed like dialogue). A Hint always gets direction. Lines the coach looked at and left plain are remembered, so the next run skips them; Mark OK is only cleared on lines whose direction changed.
+
+**Voice commands** (Proof tab → Acting; the browser asks for the microphone once). Click a button to start recording and click it again to send:
+
+- **Talk to director**: say what to change ("more bitter, and hit 'test' hard"). The instruction is transcribed (Whisper on the IndexTTS machine), the coach revises the current note and marks to match while keeping the rest, and the line is re-synthesized and played.
+- **Read it yourself**: read the line the way it should sound. Your pitch, loudness, timing, pauses and ending are measured, the coach writes direction that reproduces that reading, and you get two takes in the character's voice next to your recording: **Acted** (the acting model performing the derived direction) and **Your read, in voice** (your recording itself converted to the character's voice). **Accept** one: it becomes the line's audio, the line is marked OK, and the derived direction is saved with it. Accepting your read keeps the recording (`work/<job>/performances/`), so later re-renders use it too; **Use the acted read instead** drops it.
+
+Voice commands need acting on and both engines running (`make serve-engines`; see [PREREQUISITES.md](PREREQUISITES.md#speech-engines-real-voices)). Speech-to-text runs on the IndexTTS server's device; `make setup-engines` downloads its model (`openai/whisper-large-v3-turbo`; set `WHISPER_MODEL` for another). If `make check` says the IndexTTS server is older than this repo, restart it.
+
+Direction is optional and per beat; clearing it returns the beat to plain IndexTTS. Splitting a beat gives the second half the same direction; marks whose words are no longer in the text are ignored.
+
 ### Attributing the whole story at once (Attribution tab)
 
 Once the beats are split correctly, use the **Attribution** tab rather than going beat by beat:

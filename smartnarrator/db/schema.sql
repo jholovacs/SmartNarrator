@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS audio_beats (
     tts_ready_text TEXT,
     tenor_mood_tone TEXT NOT NULL DEFAULT '',
     delivery_notes TEXT NOT NULL DEFAULT '{}',
+    acting_json TEXT NOT NULL DEFAULT '',
     pause_after_ms INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'PENDING',
     content_hash TEXT,

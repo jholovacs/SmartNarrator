@@ -26,6 +26,12 @@ DEFAULT_CASTING_MODEL = "qwen3:14b"
 MIN_PYTHON = (3, 11)
 TRANSFER_MODES = ("auto", "path", "upload")
 LOCAL_WORDS = {"local", "none", "null", "off"}
+LOCAL_TTS_ENDPOINT = "http://127.0.0.1:9880"
+LOCAL_VOICEDESIGN_ENDPOINT = "http://127.0.0.1:9881"
+TTS_ENGINES = ("stub", "indextts2")
+ACTING_ROUTES = ("/perform", "/transcribe", "/analyze")
+TRUE_WORDS = {"1", "yes", "true", "on"}
+FALSE_WORDS = {"0", "no", "false", "off"}
 INHERIT_WORDS = {"default", "inherit", "none", "null"}
 
 
@@ -70,11 +76,11 @@ def get_value(text: str, section: str, key: str) -> str | None:
     return None
 
 
-def _yaml_scalar(value: str | None) -> str:
+def _yaml_scalar(value: str | bool | None) -> str:
     return "null" if value is None else json.dumps(value)
 
 
-def set_value(text: str, section: str, key: str, value: str | None) -> str:
+def set_value(text: str, section: str, key: str, value: str | bool | None) -> str:
     lines = text.splitlines(keepends=True)
     newline = "\r\n" if "\r\n" in text else "\n"
     rendered = _yaml_scalar(value)
@@ -145,10 +151,10 @@ def _split_endpoints(base_url: str | None, base_urls: list[str] | None = None) -
     return out
 
 
-def plan_config(text: str, args: argparse.Namespace) -> dict[tuple[str, str], str | None]:
+def plan_config(text: str, args: argparse.Namespace) -> dict[tuple[str, str], str | bool | None]:
     """Values to write; blank variables keep what the file already has."""
     llm_model = _clean(args.llm_model)
-    plan: dict[tuple[str, str], str | None] = {}
+    plan: dict[tuple[str, str], str | bool | None] = {}
     base_url = _clean_urls(args.llm_base_url)
     if base_url:
         plan[("llm", "base_url")] = base_url
@@ -187,7 +193,18 @@ def plan_config(text: str, args: argparse.Namespace) -> dict[tuple[str, str], st
         )
     tts = _clean(getattr(args, "tts_endpoint", ""))
     if tts:
-        plan[("tts", "endpoint")] = tts.rstrip("/")
+        # "local" = the IndexTTS server on this machine (make serve-engines / serve-tts).
+        plan[("tts", "endpoint")] = LOCAL_TTS_ENDPOINT if tts.casefold() in LOCAL_WORDS else tts.rstrip("/")
+    engine = _clean(getattr(args, "tts_engine", ""))
+    if engine:
+        if engine not in TTS_ENGINES:
+            raise SystemExit(f"TTS_ENGINE must be one of {', '.join(TTS_ENGINES)}")
+        plan[("tts", "engine")] = engine
+    acting = (_clean(getattr(args, "acting", "")) or "").casefold()
+    if acting:
+        if acting not in TRUE_WORDS | FALSE_WORDS:
+            raise SystemExit("ACTING must be 1 or 0")
+        plan[("tts", "acting")] = acting in TRUE_WORDS
     transfer = _clean(getattr(args, "tts_transfer", ""))
     if transfer:
         if transfer not in TRANSFER_MODES:
@@ -255,6 +272,8 @@ def _print_summary(text: str) -> None:
     print(f"  tts.endpoint             = {get_value(text, 'tts', 'endpoint')}")
     print(f"  tts.transfer             = {get_value(text, 'tts', 'transfer') or 'auto'}")
     print(f"  voicedesign.endpoint     = {get_value(text, 'voicedesign', 'endpoint') or '(local vendor/qwen-tts)'}")
+    print(f"  tts.engine               = {get_value(text, 'tts', 'engine') or 'stub'}")
+    print(f"  tts.acting               = {get_value(text, 'tts', 'acting') or 'false'}")
 
 
 # ------------------------------------------------------------------ check
@@ -302,14 +321,20 @@ def _probe_llm(base_url: str, api_key: str | None) -> tuple[bool, str, list[str]
     return True, f"{len(models)} model(s) at {req.full_url}", models
 
 
+def _health(endpoint: str) -> dict | None:
+    try:
+        with urllib.request.urlopen(endpoint.rstrip("/") + "/health", timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
 def _probe_health(endpoint: str) -> tuple[bool, str]:
     """GET <endpoint>/health of an IndexTTS or VoiceDesign server."""
     url = endpoint.rstrip("/") + "/health"
-    try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
-            body = json.loads(resp.read().decode("utf-8") or "{}")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        return False, f"cannot reach {url} ({getattr(exc, 'reason', exc)})"
+    body = _health(endpoint)
+    if body is None:
+        return False, f"cannot reach {url}"
     state = "ready" if body.get("ready") else f"loading{': ' + body['error'] if body.get('error') else ''}"
     device = f" on {body['device']}" if body.get("device") else ""
     return bool(body.get("ready")), f"{body.get('engine', 'server')} {state}{device} at {endpoint}"
@@ -433,9 +458,36 @@ def cmd_check(args: argparse.Namespace) -> int:
             )
 
     tts_ep = _clean(getattr(args, "tts_endpoint", "")) or get_value(text, "tts", "endpoint")
-    if tts_ep and (get_value(text, "tts", "engine") or "stub") != "stub":
+    if tts_ep and tts_ep.casefold() in LOCAL_WORDS:
+        tts_ep = LOCAL_TTS_ENDPOINT
+    engine = _clean(getattr(args, "tts_engine", "")) or get_value(text, "tts", "engine") or "stub"
+    if engine == "stub":
+        report(True, "tts", "stub engine: beats render as silence (TTS_ENGINE=indextts2 for real voices)")
+    elif tts_ep:
         ok, detail = _probe_health(tts_ep)
-        report(ok or None, "tts server", detail if ok else f"{detail} (start it: make serve-tts)")
+        report(ok or None, "tts server", detail if ok else f"{detail} (start it: make serve-engines)")
+    acting_raw = (_clean(getattr(args, "acting", "")) or get_value(text, "tts", "acting") or "false").casefold()
+    if engine != "stub" and acting_raw in TRUE_WORDS:
+        body = _health(tts_ep) if tts_ep else None
+        if body is not None:
+            routes = body.get("routes")
+            missing = [r for r in ACTING_ROUTES if routes is not None and r not in routes]
+            if routes is None or missing:
+                report(
+                    None,
+                    "acting routes",
+                    f"the IndexTTS server at {tts_ep} is older than this repo "
+                    f"({'no ' + ', '.join(missing) if missing else 'no route list'}); update it and restart",
+                )
+            else:
+                report(True, "acting routes", "IndexTTS has /perform, /transcribe and /analyze")
+        act_ep = (
+            get_value(text, "tts", "acting_endpoint")
+            or get_value(text, "voicedesign", "endpoint")
+            or LOCAL_VOICEDESIGN_ENDPOINT
+        )
+        ok, detail = _probe_health(act_ep)
+        report(ok or None, "acting server", detail if ok else f"{detail} (Qwen3-TTS for acting; start it: make serve-engines)")
     vd_raw = _clean(getattr(args, "voicedesign_endpoint", ""))
     vd_ep = None if (vd_raw or "").casefold() in LOCAL_WORDS else vd_raw
     vd_ep = vd_ep or (None if vd_raw else get_value(text, "voicedesign", "endpoint"))
@@ -469,6 +521,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--tts-endpoint", default="")
         p.add_argument("--tts-transfer", default="")
         p.add_argument("--voicedesign-endpoint", default="")
+        p.add_argument("--tts-engine", default="")
+        p.add_argument("--acting", default="")
         if name == "config":
             p.add_argument("--force", action="store_true", help="edit an existing config.yaml")
     args = parser.parse_args(argv)

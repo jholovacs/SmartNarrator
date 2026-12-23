@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shutil
 import sqlite3
 import sys
 import wave
@@ -23,6 +24,7 @@ from smartnarrator.audio.cache import (
     resolve_voice_for_beat,
     synthesis_content_hash,
 )
+from smartnarrator import acting as acting_mod
 from smartnarrator.audio.ffmpeg_util import find_ffmpeg, normalize_beat_wav
 from smartnarrator.audio.wavutil import is_digital_silence
 from smartnarrator.config import AppConfig, MasteringConfig, load_config
@@ -33,12 +35,23 @@ from smartnarrator.log import EventLogger, utc_now
 from smartnarrator.pipeline.machine import BeatStatus, ChunkStatus, transition
 from smartnarrator.textutil import is_speakable_text
 from smartnarrator.tts.base import SynthRequest, Synthesizer, VoiceParams
+from smartnarrator.tts.acting_client import slot_voice_prompt
 from smartnarrator.tts.emotion import build_emotion_controls, resolve_reference_clip
 from smartnarrator.tts.factory import get_synthesizer
 
 
 def _progress(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def _with_source_path(acting: dict[str, Any], job_dir: Path) -> dict[str, Any]:
+    """Point the engine at the operator recording a `source` performance names."""
+    if not acting or not acting.get("source"):
+        return acting
+    path = acting_mod.recording_path(job_dir, acting["source"])
+    if not path.is_file():
+        raise FileNotFoundError(f"recorded performance missing: {path}")
+    return {**acting, "source_path": str(path)}
 
 
 def _beat_speak_text(beat: sqlite3.Row | dict[str, Any]) -> str:
@@ -110,6 +123,7 @@ def _compute_beat_synth_plan(
     mastering: MasteringConfig,
     voice_roots: Sequence[Path],
     ffmpeg_available: bool,
+    acting_enabled: bool = False,
 ) -> dict[str, Any] | None:
     voice = resolve_voice_for_beat(
         conn, job_id=job_id, beat=beat, voice_roots=voice_roots
@@ -127,6 +141,13 @@ def _compute_beat_synth_plan(
     tenor = beat["tenor_mood_tone"] or ""
     is_narrator = bool(voice.get("is_narrator"))
     bank = voice.get("reference_bank") or {}
+
+    # Acting direction only matters when the engine can perform it (tts.acting is on).
+    acting: dict[str, Any] = {}
+    if acting_enabled and "acting_json" in beat.keys():
+        acting = acting_mod.normalize_acting(beat["acting_json"])
+        directed = acting_mod.has_direction(acting)
+        acting = acting if directed and len(_beat_speak_text(beat)) <= acting_mod.MAX_ACTED_CHARS else {}
 
     resolved_ref = resolve_reference_clip(
         reference_audio_path=voice["reference_audio_path"],
@@ -185,6 +206,7 @@ def _compute_beat_synth_plan(
         ref_audio_fingerprint=resolved_ref.fingerprint,
         emotion_controls=emo_controls if engine != "stub" or has_voice_ref else None,
         audio_spec=audio_spec if engine != "stub" else None,
+        acting=acting_mod.hash_payload(acting),
     )
 
     return {
@@ -196,7 +218,122 @@ def _compute_beat_synth_plan(
         "use_ffmpeg_norm": use_ffmpeg_norm,
         "norm_version": norm_version,
         "content_hash": chash,
+        "acting": acting,
     }
+
+
+def _synth_request(plan: dict[str, Any], text: str, sample_rate: int, job_dir: Path) -> SynthRequest:
+    voice = plan["voice"]
+    return SynthRequest(
+        text=text,
+        voice=VoiceParams(
+            profile_id=voice["voice_profile_id"],
+            name=voice["profile_name"],
+            engine=voice["engine"],
+            version=voice["voice_profile_version"],
+            speed=voice["speed"],
+            pitch=voice["pitch"],
+            reference_audio_path=voice["reference_audio_path"],
+            emotion_baseline=voice["emotion_baseline"],
+            engine_params=voice["engine_params"],
+            reference_bank=voice.get("reference_bank") or None,
+            is_narrator=bool(voice.get("is_narrator")),
+            voice_design_prompt=(
+                slot_voice_prompt(voice["reference_audio_path"]) if plan["acting"] else None
+            ),
+        ),
+        delivery_notes=plan["delivery"],
+        tenor_mood_tone=plan["tenor"],
+        sample_rate=sample_rate,
+        acting=_with_source_path(plan["acting"], job_dir) or None,
+    )
+
+
+def _normalize_render(
+    path: Path,
+    result: Any,
+    *,
+    sample_rate: int,
+    mastering: MasteringConfig,
+    ffmpeg_path: str | None,
+) -> tuple[int, int]:
+    """Trim + loudness-level a fresh engine render in place; returns (duration_ms, sample_rate)."""
+    actual_rate = result.sample_rate or sample_rate
+    duration_ms = result.duration_ms
+    if not ffmpeg_path:
+        return duration_ms, actual_rate
+    # Skip loudnorm only if a test mock wrote pure digital silence at the
+    # target sample rate; real speech/tones always get trimmed + leveled.
+    with wave.open(str(path), "rb") as wf:
+        raw_rate = wf.getframerate()
+    if raw_rate == sample_rate and is_digital_silence(path):
+        return duration_ms, raw_rate
+    return normalize_beat_wav(
+        path,
+        path,
+        sample_rate=sample_rate,
+        target_lufs=mastering.target_lufs,
+        true_peak_dbfs=mastering.true_peak_dbfs,
+        lra=mastering.lra,
+        trim_silence=mastering.trim_silence,
+        silence_threshold_db=mastering.silence_threshold_db,
+        normalize_loudness=True,
+        ffmpeg_path=ffmpeg_path,
+    )
+
+
+def render_beat_take(
+    conn: sqlite3.Connection,
+    *,
+    job_id: str,
+    job_dir: Path,
+    beat: sqlite3.Row,
+    acting: dict[str, Any],
+    synthesizer: Synthesizer,
+    dest: Path,
+    sample_rate: int,
+    engine: str,
+    mastering: MasteringConfig | None = None,
+) -> dict[str, Any]:
+    """
+    Render `beat` with alternative acting direction to `dest` without touching the job:
+    no render is registered and the beat's status is unchanged. `dest` is leveled like a
+    real beat render; the engine's raw output is kept next to it as `<dest stem>.raw.wav`.
+    """
+    text = _beat_speak_text(beat)
+    if not is_speakable_text(text):
+        raise ValueError("beat has no speakable text")
+    if getattr(synthesizer, "performer", None) is None:
+        raise ValueError("acting is off (tts.acting) for this engine")
+    mcfg = mastering or MasteringConfig()
+    ffmpeg_path = find_ffmpeg()
+    row = dict(beat)
+    row["acting_json"] = json.dumps(acting)
+    plan = _compute_beat_synth_plan(
+        conn,
+        job_id=job_id,
+        beat=row,  # type: ignore[arg-type]
+        text=text,
+        engine=engine,
+        sample_rate=sample_rate,
+        mastering=mcfg,
+        voice_roots=default_voice_bank_roots(job_dir),
+        ffmpeg_available=bool(ffmpeg_path),
+        acting_enabled=True,
+    )
+    if plan is None:
+        raise ValueError("missing voice assignment")
+    if not plan["acting"]:
+        raise ValueError("no acting direction to perform, or the line is too long to act")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    raw = dest.with_name(f"{dest.stem}.raw.wav")
+    result = synthesizer.synthesize(_synth_request(plan, text, sample_rate, job_dir), raw)
+    shutil.copyfile(raw, dest)
+    duration_ms, rate = _normalize_render(
+        dest, result, sample_rate=sample_rate, mastering=mcfg,
+        ffmpeg_path=ffmpeg_path if plan["use_ffmpeg_norm"] else None,
+    )
+    return {"wav_path": str(dest), "raw_path": str(raw), "duration_ms": duration_ms, "sample_rate": rate}
 
 
 def synthesize_beat(
@@ -239,6 +376,7 @@ def synthesize_beat(
         mastering=mcfg,
         voice_roots=roots,
         ffmpeg_available=bool(ffmpeg_path),
+        acting_enabled=getattr(synthesizer, "performer", None) is not None,
     )
     if plan is None:
         conn.execute(
@@ -287,50 +425,10 @@ def synthesize_beat(
         tmp = dest.with_suffix(".partial.wav")
         if tmp.exists():
             tmp.unlink()
-        req = SynthRequest(
-            text=text,
-            voice=VoiceParams(
-                profile_id=voice["voice_profile_id"],
-                name=voice["profile_name"],
-                engine=voice["engine"],
-                version=voice["voice_profile_version"],
-                speed=voice["speed"],
-                pitch=voice["pitch"],
-                reference_audio_path=voice["reference_audio_path"],
-                emotion_baseline=voice["emotion_baseline"],
-                engine_params=voice["engine_params"],
-                reference_bank=voice.get("reference_bank") or None,
-                is_narrator=bool(voice.get("is_narrator")),
-            ),
-            delivery_notes=delivery,
-            tenor_mood_tone=tenor,
-            sample_rate=sample_rate,
+        result = synthesizer.synthesize(_synth_request(plan, text, sample_rate, job_dir), tmp)
+        duration_ms, actual_rate = _normalize_render(
+            tmp, result, sample_rate=sample_rate, mastering=mcfg, ffmpeg_path=ffmpeg_path if use_ffmpeg_norm else None
         )
-        result = synthesizer.synthesize(req, tmp)
-
-        actual_rate = result.sample_rate or sample_rate
-        duration_ms = result.duration_ms
-
-        if use_ffmpeg_norm and ffmpeg_path:
-            # Skip loudnorm only if a test mock wrote pure digital silence at the
-            # target sample rate; real speech/tones always get trimmed + leveled.
-            with wave.open(str(tmp), "rb") as wf:
-                raw_rate = wf.getframerate()
-            if raw_rate != sample_rate or not is_digital_silence(tmp):
-                duration_ms, actual_rate = normalize_beat_wav(
-                    tmp,
-                    tmp,
-                    sample_rate=sample_rate,
-                    target_lufs=mcfg.target_lufs,
-                    true_peak_dbfs=mcfg.true_peak_dbfs,
-                    lra=mcfg.lra,
-                    trim_silence=mcfg.trim_silence,
-                    silence_threshold_db=mcfg.silence_threshold_db,
-                    normalize_loudness=True,
-                    ffmpeg_path=ffmpeg_path,
-                )
-            else:
-                actual_rate = raw_rate
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
@@ -697,6 +795,7 @@ def synth_job(
                         mastering=mcfg,
                         voice_roots=voice_roots,
                         ffmpeg_available=ffmpeg_available,
+                        acting_enabled=getattr(engine, "performer", None) is not None,
                     )
                     if is_speakable_text(text_check)
                     else None

@@ -109,6 +109,32 @@ def test_plan_config_tts_endpoints() -> None:
         helper.plan_config("", _args(tts_transfer="ftp"))
 
 
+def test_one_machine_config_local_engines_and_acting(sandbox: Path) -> None:
+    helper.cmd_config(_args(tts_engine="indextts2", tts_endpoint="local", voicedesign_endpoint="local", acting="1"))
+    cfg = _load(sandbox / "config.yaml")
+    assert cfg["tts"]["engine"] == "indextts2"
+    assert cfg["tts"]["endpoint"] == "http://127.0.0.1:9880"
+    assert cfg["tts"]["acting"] is True  # a real YAML boolean, not the string "1"
+    assert cfg["voicedesign"]["endpoint"] is None
+    helper.cmd_config(_args(force=True, acting="off", tts_engine="stub"))
+    cfg = _load(sandbox / "config.yaml")
+    assert cfg["tts"]["acting"] is False and cfg["tts"]["engine"] == "stub"
+    with pytest.raises(SystemExit):
+        helper.plan_config("", _args(acting="maybe"))
+    with pytest.raises(SystemExit):
+        helper.plan_config("", _args(tts_engine="fish"))
+
+
+def test_acting_falls_back_to_a_voicedesign_server_on_this_machine(tmp_path: Path) -> None:
+    from smartnarrator.config import LOCAL_VOICEDESIGN_ENDPOINT, load_config
+
+    path = tmp_path / "config.yaml"
+    path.write_text("tts:\n  acting: true\n  acting_endpoint: null\nvoicedesign:\n  endpoint: null\n", encoding="utf-8")
+    assert load_config(path).tts.acting_endpoint == LOCAL_VOICEDESIGN_ENDPOINT
+    path.write_text("tts:\n  acting_endpoint: null\nvoicedesign:\n  endpoint: http://mac:9881\n", encoding="utf-8")
+    assert load_config(path).tts.acting_endpoint == "http://mac:9881"
+
+
 def test_set_value_adds_missing_voicedesign_section() -> None:
     text = helper.set_value("tts:\n  engine: indextts2\n", "voicedesign", "endpoint", "http://m:9881")
     assert yaml.safe_load(text)["voicedesign"]["endpoint"] == "http://m:9881"

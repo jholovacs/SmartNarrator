@@ -23,6 +23,12 @@ Endpoints:
              - spk_audio_b64 [+ emo_audio_b64] and return_audio=true (WAV bytes;
                the result comes back as audio_b64). Use this when SmartNarrator
                runs on another machine (e.g. this server on a Mac Studio).
+  POST /perform  An acted line (source_audio_b64, e.g. from Qwen3-TTS) converted into
+             the character's voice (spk_audio_b64), with word/syllable stress edits;
+             see tools/performance.py. Needs praat-parselmouth in this venv.
+  POST /transcribe  Speech to text (audio_b64 -> text), Whisper; for spoken directions.
+  POST /analyze  How a recorded read sounds (audio_b64 + text -> per-word pitch, loudness,
+             timing, pauses, ending), for imitating the operator's reading.
 
 Path mode lets callers read and write files by path, so it is only enabled when
 listening on localhost, unless --allow-paths is given.
@@ -85,7 +91,9 @@ def _release_memory() -> None:
     try:
         import torch  # type: ignore
 
-        if torch.backends.mps.is_available():
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif torch.backends.mps.is_available():
             torch.mps.empty_cache()
     except Exception:  # noqa: BLE001
         pass
@@ -123,8 +131,14 @@ def detect_lang(text: str, explicit: str = "") -> str:
     return "EN"
 
 
-def load_engine(root: str, version: str) -> None:
+def load_engine(root: str, version: str, device: str = "auto", full_precision: bool = False) -> None:
+    """
+    device: auto (CUDA, else Apple MPS, else CPU) or an explicit cuda:0 / mps / cpu.
+    full_precision: float32 everywhere; half precision (bf16/fp16) is the default on a GPU.
+    """
     t0 = time.time()
+    dev = None if device in ("", "auto") else device
+    half = not full_precision and dev != "cpu"
     try:
         os.chdir(root)
         if root not in sys.path:
@@ -143,7 +157,8 @@ def load_engine(root: str, version: str) -> None:
             tts = IndexTTS2(
                 cfg_path=str(ckpt_25 / "config.yaml"),
                 model_dir=str(ckpt_25),
-                use_bf16=True,
+                use_bf16=half,
+                device=dev,
                 use_qwen_emo=want_qwen,
             )
             STATE.update(
@@ -165,7 +180,8 @@ def load_engine(root: str, version: str) -> None:
             tts = IndexTTS2(
                 cfg_path=str(model_dir / "config.yaml"),
                 model_dir=str(model_dir),
-                use_fp16=True,
+                use_fp16=half,
+                device=dev,
                 use_cuda_kernel=False,
                 use_deepspeed=False,
             )
@@ -311,6 +327,56 @@ def _synthesize_paths(payload: dict[str, Any]) -> str:
                 pass
 
 
+def perform_line(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    POST /perform: an acted line (from Qwen3-TTS) -> the character's voice, with stress edits.
+
+    Body: source_audio_b64 (acted WAV), spk_audio_b64 (character reference WAV), text (what is
+    spoken, for the forced aligner), edits [{span, occurrence, part, gain_db, semitones,
+    stretch, hold}]. Returns {"audio_b64", "warnings"}.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import performance  # noqa: PLC0415 - heavy deps; only needed for this endpoint
+
+    for key in ("source_audio_b64", "spk_audio_b64"):
+        if not payload.get(key):
+            raise ValueError(f"{key} is required")
+    with LOCK:
+        wav, warnings = performance.perform(
+            STATE["tts"],
+            base64.b64decode(payload["source_audio_b64"]),
+            base64.b64decode(payload["spk_audio_b64"]),
+            str(payload.get("text") or ""),
+            list(payload.get("edits") or []),
+        )
+        _release_memory()
+    return {"audio_b64": base64.b64encode(wav).decode("ascii"), "warnings": warnings}
+
+
+def listen(payload: dict[str, Any], kind: str) -> dict[str, Any]:
+    """
+    POST /transcribe {audio_b64} -> {"text"}: speech to text for spoken instructions.
+    POST /analyze {audio_b64, text} -> {"analysis"}: how the operator read the line (per word pitch,
+    loudness, timing, pauses, ending), for imitating it.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import performance  # noqa: PLC0415
+
+    if not payload.get("audio_b64"):
+        raise ValueError("audio_b64 is required")
+    audio = base64.b64decode(payload["audio_b64"])
+    with LOCK:
+        try:
+            if kind == "transcribe":
+                return {"text": performance.transcribe(audio)}
+            return {"analysis": performance.analyze_reading(audio, str(payload.get("text") or ""))}
+        finally:
+            _release_memory()
+
+
+ROUTES = ("/tts", "/perform", "/transcribe", "/analyze")
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, data: dict[str, Any]) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -337,13 +403,15 @@ class Handler(BaseHTTPRequestHandler):
                     "qwenEmo": STATE["use_qwen_emo"],
                     "device": STATE["device"],
                     "transfer": ["upload", "path"] if STATE["allow_paths"] else ["upload"],
+                    "routes": list(ROUTES),
                 },
             )
         else:
             self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if not self.path.startswith("/tts"):
+        route = next((r for r in ROUTES if self.path.startswith(r)), None)
+        if route is None:
             self._json(404, {"ok": False, "error": "not found"})
             return
         if not STATE["ready"]:
@@ -353,7 +421,12 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
             t0 = time.time()
-            result = synthesize(payload)
+            if route == "/perform":
+                result = perform_line(payload)
+            elif route in ("/transcribe", "/analyze"):
+                result = listen(payload, route[1:])
+            else:
+                result = synthesize(payload)
             self._json(
                 200,
                 {
@@ -405,14 +478,35 @@ def main() -> None:
         help="Restart the server after a request once Metal memory exceeds this many GB "
         "(0 disables). Guards against runaway growth being killed by macOS.",
     )
+    ap.add_argument(
+        "--device",
+        default=os.environ.get("INDEXTTS_DEVICE", "auto"),
+        help="auto (CUDA, else Apple MPS, else CPU) | cuda:0 | mps | cpu",
+    )
+    ap.add_argument(
+        "--full-precision",
+        action="store_true",
+        default=os.environ.get("INDEXTTS_FULL_PRECISION", "0") == "1",
+        help="float32 instead of half precision on the GPU (slower, more memory; for GPUs "
+        "that produce noise in half precision)",
+    )
+    ap.add_argument(
+        "--whisper-model",
+        default=os.environ.get("SMARTNARRATOR_WHISPER_MODEL", ""),
+        help="Hugging Face speech-to-text model for /transcribe (default "
+        "openai/whisper-large-v3-turbo; openai/whisper-small is lighter for CPU-only machines)",
+    )
     args = ap.parse_args()
+    if args.whisper_model:
+        os.environ["SMARTNARRATOR_WHISPER_MODEL"] = args.whisper_model
+    os.environ["INDEXTTS_DEVICE"] = args.device  # speech-to-text follows the engine's device
     STATE["max_mps_gb"] = args.max_mps_gb
     STATE["allow_paths"] = args.allow_paths or _is_loopback(args.host)
     root = str(Path(args.root).resolve())
     STATE["root"] = root
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     threading.Thread(
-        target=load_engine, args=(root, args.version), daemon=True
+        target=load_engine, args=(root, args.version, args.device, args.full_precision), daemon=True
     ).start()
     print(
         f"[indextts2_server] listening on http://{args.host}:{args.port} "

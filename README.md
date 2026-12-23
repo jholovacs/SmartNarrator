@@ -48,28 +48,25 @@ uv run smartnarrator master <job_id> --force
 uv run smartnarrator trim-beats <job_id>
 uv run smartnarrator split-long-beats <job_id>
 uv run smartnarrator director-audit <job_id>   # Director pass over every dialogue beat
+uv run smartnarrator direct-acting <job_id>    # Acting coach: performance note + stress marks per dialogue beat (see WORKFLOW)
 ```
 
 Mastering needs `ffmpeg` on PATH (or `SMARTNARRATOR_FFMPEG`) for loudnorm and M4B. Without it, chapter WAVs are still written via a passthrough backend for local smoke tests.
 
-## IndexTTS-2 voices (vendored)
+## Speech engines (IndexTTS-2.5 and Qwen3-TTS, vendored)
 
-IndexTTS lives under `vendor/index-tts` (cloned by setup; weights not committed).
+Real voices come from two open models installed under `vendor/` (cloned by setup; weights not committed). Everything can run on one computer with an NVIDIA GPU (12 GB runs both engines) or an Apple Silicon Mac:
 
 ```bash
-# One-time: clone + install GPU deps into vendor/index-tts/.venv
-uv run smartnarrator indextts-setup
-
-# One-time: download IndexTTS-2.5 weights into vendor/index-tts/checkpoints
-uv run smartnarrator indextts-setup --skip-clone --skip-sync --download-model 2.5
-
-# Start the TTS server (separate terminal)
-uv run smartnarrator indextts-serve
+make setup-engines        # one time: both engines + models (~20 GB download)
+make serve-engines        # second terminal: both servers; Ctrl+C stops them
+make config FORCE_CONFIG=1 TTS_ENGINE=indextts2 TTS_ENDPOINT=local VOICEDESIGN_ENDPOINT=http://127.0.0.1:9881 ACTING=1
+make check
 ```
 
-`config.yaml` already points at `engine: indextts2` / `http://127.0.0.1:9880`.
+`make serve-engines` picks CUDA, then Apple Metal, then the CPU; choose explicitly with `TTS_DEVICE=cuda:1` / `VOICEDESIGN_DEVICE=cpu`, and `FULL_PRECISION=1` for float32. [PREREQUISITES.md](PREREQUISITES.md#speech-engines-real-voices) has the step-by-step guide, hardware sizes and options for smaller GPUs.
 
-The IndexTTS and VoiceDesign servers can also run on another machine (for example an Apple Silicon Mac): `make serve-tts SERVE_HOST=0.0.0.0` and `make serve-voicedesign SERVE_HOST=0.0.0.0` there, then `make config FORCE_CONFIG=1 TTS_ENDPOINT=http://<host>:9880 VOICEDESIGN_ENDPOINT=http://<host>:9881` here. Audio is sent over HTTP, so no shared folders are needed. LLM roles (`llm`, `director`, `casting`, `normalize`, `proof`) can likewise point at separate OpenAI-compatible servers (`DIRECTOR_BASE_URL=...`, `CASTING_BASE_URL=...`) or a `base_urls` pool of servers for horizontal scaling. See [PREREQUISITES.md](PREREQUISITES.md#running-the-tts-engines-on-another-machine).
+As an advanced setup the engines can run on another machine (for example a Mac Studio): `make serve-engines SERVE_HOST=0.0.0.0` there, then `make config FORCE_CONFIG=1 TTS_ENDPOINT=http://<host>:9880 VOICEDESIGN_ENDPOINT=http://<host>:9881` here. Audio is sent over HTTP, so no shared folders are needed. LLM roles (`llm`, `director`, `casting`, `normalize`, `proof`) can likewise point at separate OpenAI-compatible servers (`DIRECTOR_BASE_URL=...`, `CASTING_BASE_URL=...`) or a `base_urls` pool of servers for horizontal scaling. See [PREREQUISITES.md](PREREQUISITES.md#running-the-engines-on-another-machine).
 
 Characters need a short reference WAV on each `voice_profiles.reference_audio_path`. Beat `tenor_mood_tone` / `delivery_notes` drive emotion. Assign in review → `import-review` → `approve` → `synth`.
 

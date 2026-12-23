@@ -23,6 +23,7 @@ _COPY_COLUMNS = (
     "speaker_label",
     "tenor_mood_tone",
     "delivery_notes",
+    "acting_json",
     "status",
     "is_user_locked",
     "proof_ok",

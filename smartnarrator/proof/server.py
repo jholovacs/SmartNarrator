@@ -13,8 +13,10 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from smartnarrator.proof import agent as proof_agent
+from smartnarrator.proof import acting_director
 from smartnarrator.proof import director as proof_director
 from smartnarrator.proof import service as proof_service
+from smartnarrator.proof import voice_coach
 from smartnarrator.proof.tasks import (
     LOG_DIR,
     RUNS_FILE,
@@ -337,6 +339,11 @@ class ProofHandler(BaseHTTPRequestHandler):
                     raise proof_service.ProofError("audiobook MP3 not built yet")
                 self._send_file_download(mp3, mp3.name, "audio/mpeg")
                 return
+            if path.startswith("/api/beats/") and "/takes/" in path:
+                beat_id, _, name = path[len("/api/beats/") :].partition("/takes/")
+                wav = voice_coach.take_wav(self.job_id, beat_id, name.removesuffix(".wav"), **self._kwargs())
+                self._send(200, wav.read_bytes(), "audio/wav")
+                return
             if path.startswith("/api/beats/") and path.endswith("/audio"):
                 beat_id = path[len("/api/beats/") : -len("/audio")]
                 wav = proof_service.wav_path_for_beat(self.job_id, beat_id, **self._kwargs())
@@ -426,6 +433,7 @@ class ProofHandler(BaseHTTPRequestHandler):
                     tts_ready_text=body.get("tts_ready_text"),
                     tenor_mood_tone=body.get("tenor_mood_tone"),
                     delivery_notes=body.get("delivery_notes"),
+                    acting=body.get("acting"),
                     pause_after_ms=body.get("pause_after_ms"),
                     **kw,
                 )
@@ -449,6 +457,28 @@ class ProofHandler(BaseHTTPRequestHandler):
                     self.job_id, beat_id, str(body.get("note") or ""), **kw
                 )
                 self._json(200, {"ok": True, **result})
+                return
+            if path.startswith("/api/beats/") and path.endswith("/acting-suggest"):
+                beat_id = path[len("/api/beats/") : -len("/acting-suggest")]
+                result = acting_director.direct_beat(
+                    self.job_id, beat_id, str(body.get("hint") or ""), **kw
+                )
+                self._json(200, {"ok": True, **result})
+                return
+            voice_routes = {
+                "/acting-voice": voice_coach.talk_to_director,
+                "/acting-simulate": voice_coach.simulate,
+            }
+            suffix = next((r for r in voice_routes if path.endswith(r)), None)
+            if path.startswith("/api/beats/") and suffix:
+                beat_id = path[len("/api/beats/") : -len(suffix)]
+                result = voice_routes[suffix](self.job_id, beat_id, str(body.get("audio_b64") or ""), **kw)
+                self._json(200, {"ok": True, **result})
+                return
+            if path.startswith("/api/beats/") and path.endswith("/acting-accept"):
+                beat_id = path[len("/api/beats/") : -len("/acting-accept")]
+                beat = voice_coach.accept_take(self.job_id, beat_id, str(body.get("take") or ""), **kw)
+                self._json(200, {"ok": True, "beat": beat})
                 return
             if path == "/api/director-audit/apply":
                 ids = body.get("beat_ids")

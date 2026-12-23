@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "smartnarrator/acting_narration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reading",
+    "drama",
+    "note",
+    "stress"
+  ],
+  "properties": {
+    "reading": {
+      "type": "string",
+      "description": "Your reading of the moment, written before directing: what just happened, what the speaker wants from the listener, and what they feel underneath. 1-2 sentences."
+    },
+    "drama": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 3,
+      "description": "How dramatic this moment is for the narrator: 0 ordinary, 1 mild feeling, 2 clearly dramatic, 3 peak of the story."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 600,
+      "description": "How the line is acted: subtext, energy, and where pitch rises, falls or stays flat. Empty string when the line needs no special direction."
+    },
+    "stress": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "span",
+          "kind",
+          "part",
+          "occurrence"
+        ],
+        "properties": {
+          "span": {
+            "type": "string",
+            "description": "The word or short phrase to mark, copied exactly from the line."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "stress",
+              "drop",
+              "drain"
+            ]
+          },
+          "part": {
+            "type": "string",
+            "description": "Leading letters of the span's first word when only that syllable carries the stress (e.g. \"def\" for definitely); otherwise an empty string."
+          },
+          "occurrence": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0 for the first time the span appears in the line, 1 for the second, and so on."
+          }
+        }
+      }
+    }
+  }
+}

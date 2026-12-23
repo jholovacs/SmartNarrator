@@ -56,11 +56,11 @@ normalize:
     - refuse
 
 tts:
-  # stub | indextts2
+  # stub (silent, no GPU) | indextts2
   engine: indextts2
-  # uv run smartnarrator indextts-setup && uv run smartnarrator indextts-serve
-  # Another machine works too (e.g. a Mac Studio running `make serve-tts SERVE_HOST=0.0.0.0`):
-  #   endpoint: "http://mac-studio.local:9880"
+  # make setup-engines once, then `make serve-engines` (this machine, port 9880).
+  # Another machine works too (e.g. a Mac Studio running `make serve-engines SERVE_HOST=0.0.0.0`):
+  #   endpoint: "http://192.168.1.50:9880"
   endpoint: "http://127.0.0.1:9880"
   # auto: send/receive WAV bytes when the endpoint is not localhost, else share file paths.
   # upload: always send bytes. path: always share paths (needs the same paths on both machines).
@@ -76,6 +76,15 @@ tts:
   # ~300-character request can exhaust memory on a Mac (MPS) server. 0 disables.
   max_chunk_chars: 260
   chunk_gap_ms: 140
+  # Acting: dialogue beats that carry acting direction (a performance note and stress marks,
+  # written by `direct-acting` or edited on the Proof tab's Acting panel) are acted by Qwen3-TTS
+  # and then converted into the character's voice by the IndexTTS server's /perform endpoint.
+  # Beats without direction keep using plain IndexTTS. Needs both engines (make serve-engines).
+  acting: false
+  # Qwen3-TTS server for acting. null = `voicedesign.endpoint`, or http://127.0.0.1:9881
+  # (the VoiceDesign server `make serve-engines` starts) when that is null too.
+  acting_endpoint: null
+  acting_timeout_s: 600
 
 mastering:
   target_lufs: -23.0
@@ -118,14 +127,23 @@ proof:
   api_key: null
   model_name: null
 
+acting:
+  # The acting coach (`direct-acting`) writes each dialogue line's performance note and stress
+  # marks. Reading subtext is the hard part, so use your strongest model here; null = `llm`.
+  base_url: null
+  api_key: null
+  model_name: null
+  temperature: 0.2
+
 paths:
   work_dir: work
 
 voicedesign:
   # Qwen3-TTS VoiceDesign renders the candidate takes for `cast-voices`.
-  # null = run it on this machine (make setup-qwen-tts). Set a URL to use a
-  # `make serve-voicedesign SERVE_HOST=0.0.0.0` server elsewhere, e.g. a Mac Studio:
-  #   endpoint: "http://mac-studio.local:9881"
+  # A running VoiceDesign server: "http://127.0.0.1:9881" when `make serve-engines` runs
+  # on this machine (casting reuses its loaded model), or another machine's URL.
+  # null = load the model in a separate process for each casting run (use this only
+  # when no VoiceDesign server is running).
   endpoint: null
   device: auto        # local worker only: auto | cuda:0 | mps | cpu
   timeout_s: 1800

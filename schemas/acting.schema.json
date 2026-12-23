@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "smartnarrator/acting",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reading",
+    "note",
+    "stress"
+  ],
+  "properties": {
+    "reading": {
+      "type": "string",
+      "description": "Your reading of the moment, written before directing: what just happened, what the speaker wants from the listener, and what they feel underneath. 1-2 sentences."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 600,
+      "description": "How the line is acted: subtext, energy, and where pitch rises, falls or stays flat. Empty string when the line needs no special direction."
+    },
+    "stress": {
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "span",
+          "kind",
+          "part",
+          "occurrence"
+        ],
+        "properties": {
+          "span": {
+            "type": "string",
+            "description": "The word or short phrase to mark, copied exactly from the line."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "stress",
+              "rise",
+              "drop",
+              "punch",
+              "drain",
+              "collapse"
+            ]
+          },
+          "part": {
+            "type": "string",
+            "description": "Leading letters of the span's first word when only that syllable carries the stress (e.g. \"def\" for definitely); otherwise an empty string."
+          },
+          "occurrence": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0 for the first time the span appears in the line, 1 for the second, and so on."
+          }
+        }
+      }
+    }
+  }
+}
