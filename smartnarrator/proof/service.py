@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
+import stat
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +18,7 @@ from smartnarrator.db import repos
 from smartnarrator.ids import new_id
 from smartnarrator.log import EventLogger, utc_now
 from smartnarrator.pipeline.machine import BeatStatus
+from smartnarrator.proof.tasks import RUNS_FILE, read_runs
 from smartnarrator.textutil import is_speakable_text
 from smartnarrator.tts.emotion import (
     CANONICAL_MOOD_BUCKETS,
@@ -1731,6 +1736,42 @@ def _last_activity(job_dir: Path) -> float:
     return max(stamps, default=0.0)
 
 
+_UNANALYZED_CHUNK_STATUSES = (
+    "PENDING",
+    "PASS1_RUNNING",
+    "PASS1_DONE",
+    "PASS2_RUNNING",
+    "FAILED",
+)
+
+
+def _project_stage(
+    job_status: str,
+    chunk_total: int,
+    analyzed: int,
+    failed_chunks: int,
+    beat_total: int,
+    synthesized: int,
+    proof_ok: int,
+) -> str:
+    """Short human label for where a project is in the pipeline."""
+    if job_status == "completed":
+        return "Mastered"
+    if chunk_total == 0:
+        return "Ingested"
+    if failed_chunks:
+        return f"Analysis: {failed_chunks} chunk(s) failed"
+    if analyzed < chunk_total:
+        return f"Analyzing ({analyzed}/{chunk_total})" if analyzed else "Needs analysis"
+    if beat_total == 0:
+        return "Needs analysis"
+    if synthesized < beat_total:
+        return f"Synthesizing ({synthesized}/{beat_total})" if synthesized else "Ready to cast & synth"
+    if proof_ok < beat_total:
+        return f"Proofing ({proof_ok}/{beat_total})"
+    return "Ready to master"
+
+
 def _project_summary(job_dir: Path) -> dict[str, Any] | None:
     """Read-only summary of one `work/<job_id>/pipeline.db` (never migrates)."""
     db_path = job_dir / "pipeline.db"
@@ -1770,24 +1811,58 @@ def _project_summary(job_dir: Path) -> dict[str, Any] | None:
         conn.close()
     chunks = {r["status"]: int(r["n"]) for r in chunk_rows}
     activity = _last_activity(job_dir)
+    chunk_total = sum(chunks.values())
+    analyzed = chunk_total - sum(chunks.get(k, 0) for k in _UNANALYZED_CHUNK_STATUSES)
+    beat_total = int(beats["total"] or 0)
+    synthesized = int(beats["synthesized"] or 0)
+    proof_ok = int(beats["proof_ok"] or 0)
+    failed_chunks = chunks.get("FAILED", 0)
+    runs = read_runs(job_dir / RUNS_FILE, 1)
+    last_run = runs[0] if runs else None
     return {
         "job_id": job["id"],
         "title": job["title"],
         "status": job["status"],
+        "stage": _project_stage(
+            job["status"], chunk_total, analyzed, failed_chunks, beat_total, synthesized, proof_ok
+        ),
         "created_at": job["created_at"],
         "updated_at": job["updated_at"],
         "last_activity": activity,
         "chapter_count": int(chapters or 0),
-        "chunk_count": sum(chunks.values()),
-        "chunks_analyzed": chunks.get("PASS2_DONE", 0),
-        "beat_count": int(beats["total"] or 0),
-        "beats_synthesized": int(beats["synthesized"] or 0),
-        "beats_proof_ok": int(beats["proof_ok"] or 0),
+        "chunk_count": chunk_total,
+        "chunks_analyzed": analyzed,
+        "chunks_failed": failed_chunks,
+        "beat_count": beat_total,
+        "beats_synthesized": synthesized,
+        "beats_proof_ok": proof_ok,
+        "last_run": last_run,
+        "archived": _archived_at(job_dir) is not None,
+        "archived_at": _archived_at(job_dir),
+        "needs_attention": bool(
+            failed_chunks or (last_run and last_run.get("status") == "failed")
+        ),
     }
 
 
+ARCHIVE_MARKER = "archived.json"
+
+
+def _archived_at(job_dir: Path) -> str | None:
+    marker = job_dir / ARCHIVE_MARKER
+    if not marker.is_file():
+        return None
+    try:
+        return str(json.loads(marker.read_text(encoding="utf-8")).get("archived_at") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 def list_projects(
-    *, config_path: Path | str | None = None, work_dir: Path | str | None = None
+    *,
+    config_path: Path | str | None = None,
+    work_dir: Path | str | None = None,
+    include_archived: bool = True,
 ) -> list[dict[str, Any]]:
     """All jobs under `work/<job_id>/pipeline.db`, most recently active first."""
     root = work_root(config_path=config_path, work_dir=work_dir)
@@ -1798,8 +1873,9 @@ def list_projects(
         if not job_dir.is_dir() or not (job_dir / "pipeline.db").is_file():
             continue
         summary = _project_summary(job_dir)
-        if summary is not None:
-            projects.append(summary)
+        if summary is None or (summary["archived"] and not include_archived):
+            continue
+        projects.append(summary)
     projects.sort(key=lambda p: (p["last_activity"], p["updated_at"] or ""), reverse=True)
     return projects
 
@@ -1807,8 +1883,78 @@ def list_projects(
 def default_project_id(
     *, config_path: Path | str | None = None, work_dir: Path | str | None = None
 ) -> str | None:
-    projects = list_projects(config_path=config_path, work_dir=work_dir)
+    """Most recently active project that is not archived."""
+    projects = list_projects(
+        config_path=config_path, work_dir=work_dir, include_archived=False
+    )
     return projects[0]["job_id"] if projects else None
+
+
+def project_dir(
+    job_id: str, *, config_path: Path | str | None = None, work_dir: Path | str | None = None
+) -> Path:
+    """`work/<job_id>` for an existing project; rejects anything that is not a plain job id."""
+    job_id = (job_id or "").strip()
+    if not job_id or Path(job_id).name != job_id or job_id.startswith((".", "_")):
+        raise ProofError(f"invalid project id: {job_id or '(empty)'}")
+    path = work_root(config_path=config_path, work_dir=work_dir) / job_id
+    if not (path / "pipeline.db").is_file():
+        raise ProofError(f"unknown project: {job_id}")
+    return path
+
+
+def rename_project(job_id: str, title: str, **kwargs: Any) -> dict[str, Any]:
+    project_dir(job_id, **kwargs)
+    return update_job_title(job_id, title, **kwargs)
+
+
+def set_project_archived(job_id: str, archived: bool, **kwargs: Any) -> dict[str, Any]:
+    """Archiving only hides a project from the default list; nothing is moved or deleted."""
+    path = project_dir(job_id, **kwargs)
+    marker = path / ARCHIVE_MARKER
+    if archived:
+        if not marker.is_file():
+            marker.write_text(
+                json.dumps({"archived_at": utc_now()}) + "\n", encoding="utf-8"
+            )
+    elif marker.is_file():
+        marker.unlink()
+    return {"job_id": job_id, "archived": archived, "archived_at": _archived_at(path)}
+
+
+def project_disk_usage(job_id: str, **kwargs: Any) -> dict[str, Any]:
+    path = project_dir(job_id, **kwargs)
+    total = files = 0
+    for dirpath, _dirs, names in os.walk(path):
+        for name in names:
+            try:
+                total += (Path(dirpath) / name).stat().st_size
+                files += 1
+            except OSError:
+                pass
+    return {"job_id": job_id, "path": str(path.resolve()), "bytes": total, "files": files}
+
+
+def _force_remove(func: Any, path: str, _exc: Any) -> None:
+    # Windows refuses to delete read-only files; clear the flag and retry once.
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def delete_project(job_id: str, confirm: str, **kwargs: Any) -> dict[str, Any]:
+    """Permanently remove `work/<job_id>/`; `confirm` must repeat the job id."""
+    path = project_dir(job_id, **kwargs)
+    if (confirm or "").strip() != job_id:
+        raise ProofError("deletion not confirmed")
+    usage = project_disk_usage(job_id, **kwargs)
+    handler = {"onexc": _force_remove} if sys.version_info >= (3, 12) else {"onerror": _force_remove}
+    try:
+        shutil.rmtree(path, **handler)
+    except OSError as exc:
+        raise ProofError(
+            f"could not delete {path} ({exc}); close anything using its files and retry"
+        ) from exc
+    return {"job_id": job_id, "deleted": True, "bytes": usage["bytes"], "files": usage["files"]}
 
 
 def update_job_title(job_id: str, title: str, **kwargs: Any) -> dict[str, Any]:

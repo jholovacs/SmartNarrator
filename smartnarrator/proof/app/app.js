@@ -52,6 +52,8 @@
     dryPlaying: false,
     dryPaused: false,
     projects: [],
+    showArchived: false,
+    runIndex: {},
     activeJob: null,
     workDir: "",
     taskTimer: null,
@@ -149,11 +151,13 @@
 
   function setTab(name) {
     state.tab = name;
+    $("viewProjects").hidden = name !== "projects";
     $("viewProof").hidden = name !== "proof";
     $("viewVoices").hidden = name !== "voices";
     $("viewFinishing").hidden = name !== "finishing";
     $("viewPipeline").hidden = name !== "pipeline";
     for (const [id, tab] of [
+      ["tabProjects", "projects"],
       ["tabProof", "proof"],
       ["tabVoices", "voices"],
       ["tabFinishing", "finishing"],
@@ -165,6 +169,11 @@
     }
     if (name === "finishing") updateFinishingPanel();
     if (name !== "finishing") stopDryRun({ keepIndex: true });
+    if (name === "projects") {
+      loadProjects().catch((err) => setPipelineStatus(String(err.message || err)));
+      loadRecentRuns().catch(() => {});
+    }
+    if (name === "pipeline") loadRuns().catch(() => {});
   }
 
   function speakableBeats() {
@@ -657,7 +666,7 @@
       sel.disabled = true;
     } else {
       sel.disabled = false;
-      for (const p of state.projects) {
+      for (const p of state.projects.filter((x) => !x.archived || x.job_id === state.activeJob)) {
         const opt = document.createElement("option");
         opt.value = p.job_id;
         opt.textContent = `${p.title || "Untitled"} — ${projectProgress(p)} — ${p.job_id}`;
@@ -666,8 +675,7 @@
       }
       sel.value = state.activeJob || "";
     }
-    $("emptyState").hidden = state.projects.length > 0;
-    $("workDirLabel").textContent = state.workDir || "work/";
+    renderProjectsTable();
     const active = state.projects.find((p) => p.job_id === state.activeJob);
     $("pipelineProjectLabel").textContent = active
       ? `${active.title || "Untitled"} · ${projectProgress(active)}`
@@ -695,12 +703,344 @@
     clearJobState();
     await loadJob();
     pollTasks();
+    loadRuns().catch(() => {});
+  }
+
+  // ---------------------------------------------------------------- projects home
+
+  function parseTime(v) {
+    if (v === null || v === undefined || v === "") return null;
+    const d = typeof v === "number" ? new Date(v * 1000) : new Date(v);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function relTime(v) {
+    const d = parseTime(v);
+    if (!d || d.getTime() <= 0) return "never";
+    const sec = Math.max(0, (Date.now() - d.getTime()) / 1000);
+    if (sec < 60) return "just now";
+    if (sec < 3600) return `${Math.floor(sec / 60)} min ago`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)} h ago`;
+    if (sec < 86400 * 30) return `${Math.floor(sec / 86400)} d ago`;
+    return d.toLocaleDateString();
+  }
+
+  function fmtWhen(v) {
+    const d = parseTime(v);
+    return d ? d.toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "—";
+  }
+
+  function fmtDuration(sec) {
+    if (sec === null || sec === undefined) return "";
+    const s = Math.round(sec);
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  }
+
+  function miniBar(label, done, total) {
+    const pct = total ? Math.min(100, (100 * done) / total) : 0;
+    return `<div class="mini-bar"><span>${label}</span><span class="track"><span class="${
+      total && done >= total ? "done" : ""
+    }" style="width:${pct}%"></span></span><span>${done}/${total}</span></div>`;
+  }
+
+  function runChip(status) {
+    return `<span class="run-chip ${escapeAttr(status)}">${escapeHtml(status)}</span>`;
+  }
+
+  function renderProjectsTable() {
+    $("workDirLabel").textContent = state.workDir || "work/";
+    const archivedCount = state.projects.filter((p) => p.archived).length;
+    const shown = state.projects.filter((p) => state.showArchived || !p.archived);
+    $("emptyState").hidden = state.projects.length > 0;
+    $("projectsCard").hidden = state.projects.length === 0;
+    $("archivedToggle").hidden = archivedCount === 0;
+    $("archivedLabel").textContent = `Show archived (${archivedCount})`;
+    $("showArchived").checked = state.showArchived;
+    const attention = state.projects.filter((p) => p.needs_attention);
+    $("projectsDot").hidden = attention.length === 0;
+    $("projectsDot").title = attention.length
+      ? `${attention.length} project(s) need attention`
+      : "";
+    const head = `<div class="project-row head"><span>Project</span><span>Stage</span><span>Progress</span><span>Last activity</span><span>Last run</span><span></span></div>`;
+    const rows = shown.map((p) => {
+      const bars = [];
+      if (p.chunk_count) bars.push(miniBar("analyzed", p.chunks_analyzed, p.chunk_count));
+      if (p.beat_count) {
+        bars.push(miniBar("proofed", p.beats_proof_ok, p.beat_count));
+        bars.push(miniBar("audio", p.beats_synthesized, p.beat_count));
+      }
+      const run = p.last_run;
+      const runCell = run
+        ? `${runChip(run.status)} <span class="project-when">${escapeHtml(run.action)} · ${escapeHtml(
+            relTime(run.ended_at || run.started_at)
+          )}</span>${run.error ? `<p class="run-error">${escapeHtml(run.error)}</p>` : ""}`
+        : `<span class="project-when">—</span>`;
+      const failedNote = p.chunks_failed
+        ? `<small>${p.chunks_failed} failed chunk(s) — rerun Resume analysis</small>`
+        : "";
+      const id = escapeAttr(p.job_id);
+      const cls = `${p.job_id === state.activeJob ? " active" : ""}${p.archived ? " archived" : ""}`;
+      return `<div class="project-row${cls}" data-job="${id}">
+        <div><div class="project-title">${escapeHtml(p.title || "Untitled")}${
+          p.archived ? '<span class="archived-tag">archived</span>' : ""
+        }</div>
+          <div class="project-id">${escapeHtml(p.job_id)} · ${p.chapter_count} ch</div></div>
+        <div class="project-stage">${escapeHtml(p.stage || p.status)}${failedNote}
+          <small>job: ${escapeHtml(p.status)}</small></div>
+        <div class="mini-bars">${bars.join("") || '<span class="project-when">—</span>'}</div>
+        <div class="project-when">${escapeHtml(relTime(p.last_activity))}</div>
+        <div>${runCell}</div>
+        <div class="project-actions">
+          <button type="button" class="primary" data-open="proof" data-job="${id}">Open</button>
+          <button type="button" data-open="pipeline" data-job="${id}">Pipeline</button>
+          <details class="row-menu">
+            <summary aria-label="More actions" title="More actions">&#x22EF;</summary>
+            <div class="row-menu-items">
+              <button type="button" data-act="rename" data-job="${id}">Rename…</button>
+              <button type="button" data-act="${p.archived ? "unarchive" : "archive"}" data-job="${id}">${
+                p.archived ? "Unarchive" : "Archive"
+              }</button>
+              <button type="button" class="danger" data-act="delete" data-job="${id}">Delete…</button>
+            </div>
+          </details>
+        </div>
+      </div>`;
+    });
+    $("projectsTable").innerHTML = rows.length
+      ? head + rows.join("")
+      : '<p class="hint">All projects are archived. Tick “Show archived” to see them.</p>';
+  }
+
+  // ---------------------------------------------------------------- dialog
+
+  function askDialog({ title, html = "", input = null, okLabel = "OK", danger = false }) {
+    return new Promise((resolve) => {
+      const box = $("dialog");
+      const ok = $("dialogOk");
+      const field = $("dialogInput");
+      $("dialogTitle").textContent = title;
+      $("dialogBody").innerHTML = html;
+      $("dialogInputWrap").hidden = !input;
+      $("dialogInputLabel").textContent = input?.label || "";
+      field.value = input?.value || "";
+      field.placeholder = input?.placeholder || "";
+      ok.textContent = okLabel;
+      ok.classList.toggle("danger", danger);
+      const valid = () => {
+        if (!input) return true;
+        const v = field.value.trim();
+        return input.mustEqual !== undefined ? v === input.mustEqual : v.length > 0;
+      };
+      const sync = () => {
+        ok.disabled = !valid();
+      };
+      const finish = (value) => {
+        box.hidden = true;
+        field.oninput = null;
+        field.onkeydown = null;
+        $("dialogForm").onsubmit = null;
+        $("dialogCancel").onclick = null;
+        box.onclick = null;
+        state.dialogClose = null;
+        resolve(value);
+      };
+      field.oninput = sync;
+      $("dialogForm").onsubmit = (ev) => {
+        ev.preventDefault();
+        if (valid()) finish(input ? field.value.trim() : true);
+      };
+      field.onkeydown = (ev) => {
+        if (ev.key === "Enter") $("dialogForm").requestSubmit();
+      };
+      $("dialogCancel").onclick = () => finish(null);
+      box.onclick = (ev) => {
+        if (ev.target === box) finish(null);
+      };
+      state.dialogClose = () => finish(null);
+      sync();
+      box.hidden = false;
+      (input ? field : ok).focus();
+      if (input) field.select();
+    });
+  }
+
+  function fmtBytes(n) {
+    if (!n) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+    return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`;
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  async function applyProjectsPayload(data) {
+    const previous = state.activeJob;
+    state.projects = data.projects || [];
+    state.activeJob = data.active || null;
+    state.workDir = data.work_dir || state.workDir;
+    renderProjects();
+    loadRecentRuns().catch(() => {});
+    if (state.activeJob !== previous) {
+      clearJobState();
+      await loadJob();
+      loadRuns().catch(() => {});
+    }
+  }
+
+  function projectById(jobId) {
+    return state.projects.find((p) => p.job_id === jobId) || null;
+  }
+
+  async function renameProject(jobId) {
+    const p = projectById(jobId);
+    if (!p) return;
+    const title = await askDialog({
+      title: "Rename project",
+      html: `<p>Project <code>${escapeHtml(jobId)}</code></p>`,
+      input: { label: "Title", value: p.title || "" },
+      okLabel: "Rename",
+    });
+    if (!title || title === p.title) return;
+    const data = await api("/api/projects/rename", {
+      method: "POST",
+      body: JSON.stringify({ job_id: jobId, title }),
+    });
+    await applyProjectsPayload(data);
+    if (jobId === state.activeJob) {
+      $("titleInput").value = title;
+      if (state.job) state.job.title = title;
+      document.title = `${title} · SmartNarrator`;
+    }
+    setPipelineStatus(`Renamed to “${title}”.`);
+  }
+
+  async function archiveProject(jobId, archived) {
+    const p = projectById(jobId);
+    const data = await api("/api/projects/archive", {
+      method: "POST",
+      body: JSON.stringify({ job_id: jobId, archived }),
+    });
+    await applyProjectsPayload(data);
+    const name = p?.title || jobId;
+    setPipelineStatus(
+      archived
+        ? `Archived “${name}”. It is hidden from the list; tick “Show archived” to find it.`
+        : `Restored “${name}”.`
+    );
+  }
+
+  async function deleteProject(jobId) {
+    const p = projectById(jobId);
+    if (!p) return;
+    const info = await api(`/api/projects/info?job_id=${encodeURIComponent(jobId)}`);
+    const phrase = (p.title || "").trim() || jobId;
+    const ok = await askDialog({
+      title: "Delete project permanently?",
+      html: `<p>This deletes <strong>${escapeHtml(p.title || "Untitled")}</strong> and everything in
+        <code>${escapeHtml(info.path)}</code> — ${info.files} files, ${escapeHtml(fmtBytes(info.bytes))}:
+        the pipeline database, beats, cast, rendered audio and masters.</p>
+        <p class="warn">This cannot be undone. Archive instead if you only want it out of the way.</p>
+        <p>Shared voices under <code>voices/</code> and the run logs in <code>work/_ui_logs</code> are kept.</p>`,
+      input: { label: `Type “${phrase}” to confirm`, value: "", placeholder: phrase, mustEqual: phrase },
+      okLabel: "Delete project",
+      danger: true,
+    });
+    if (!ok) return;
+    const data = await api("/api/projects/delete", {
+      method: "POST",
+      body: JSON.stringify({ job_id: jobId, confirm: jobId }),
+    });
+    await applyProjectsPayload(data);
+    loadRecentRuns().catch(() => {});
+    setPipelineStatus(`Deleted “${p.title || jobId}” (${fmtBytes(data.result?.bytes || 0)} freed).`);
+  }
+
+  async function openProject(jobId, tab) {
+    if (jobId !== state.activeJob) {
+      await withBusy(() => switchProject(jobId), {
+        title: "Opening project…",
+        detail: "Loading beats, cast, and voices for the selected project.",
+      });
+    }
+    setTab(tab);
+  }
+
+  // ---------------------------------------------------------------- run history
+
+  function renderRunList(el, runs, { showProject = false } = {}) {
+    for (const r of runs) state.runIndex[r.id] = r;
+    if (!runs.length) {
+      el.innerHTML = '<p class="hint">No runs yet.</p>';
+      return;
+    }
+    el.innerHTML = runs
+      .map((r) => {
+        const proj = showProject
+          ? state.projects.find((p) => p.job_id === r.job_id)?.title ||
+            (r.job_id ? `${r.job_id} (deleted project)` : "(no project)")
+          : "";
+        const dur = fmtDuration(r.duration_s);
+        const code =
+          r.returncode === null || r.returncode === undefined || r.status === "succeeded"
+            ? ""
+            : ` · exit ${r.returncode}`;
+        return `<button type="button" class="run-item" data-run="${escapeAttr(r.id)}">
+          <span>${escapeHtml(fmtWhen(r.ended_at || r.started_at))}</span>
+          <span>${escapeHtml(r.action)}</span>
+          <span>${runChip(r.status)}</span>
+          <span class="run-what">${proj ? `<strong>${escapeHtml(proj)}</strong>` : ""}
+            ${r.error ? `<span class="run-error">${escapeHtml(r.error)}</span>` : ""}
+            <small>${escapeHtml(r.command || "")}${dur ? ` · ${dur}` : ""}${code}</small></span>
+        </button>`;
+      })
+      .join("");
+  }
+
+  async function loadRuns() {
+    const job = state.activeJob;
+    if (!job) {
+      renderRunList($("runHistory"), []);
+      return;
+    }
+    const data = await api(`/api/runs?job_id=${encodeURIComponent(job)}&limit=30`);
+    if (job === state.activeJob) renderRunList($("runHistory"), data.runs || []);
+  }
+
+  async function loadRecentRuns() {
+    const data = await api("/api/runs?limit=12");
+    renderRunList($("recentRuns"), data.runs || [], { showProject: true });
+  }
+
+  async function openRun(runId) {
+    const r = state.runIndex[runId];
+    if (!r) return;
+    $("runViewerTitle").textContent = `${r.action}: ${r.status}`;
+    const dur = fmtDuration(r.duration_s);
+    $("runViewerMeta").textContent =
+      `smartnarrator ${r.command || ""} · ${fmtWhen(r.started_at)}${dur ? ` · ${dur}` : ""}` +
+      (r.returncode === null || r.returncode === undefined ? "" : ` · exit ${r.returncode}`) +
+      (r.error ? ` · ${r.error}` : "");
+    const log = $("runViewerLog");
+    log.textContent = "Loading…";
+    $("runViewer").hidden = false;
+    try {
+      const data = await api(`/api/runs/log?name=${encodeURIComponent(r.log_name || "")}&tail=3000`);
+      log.textContent =
+        (data.truncated ? `… (showing last 3000 of ${data.line_count} lines)\n` : "") +
+          data.lines.join("\n") || "(empty log)";
+    } catch (err) {
+      log.textContent = String(err.message || err);
+    }
+    log.scrollTop = log.scrollHeight;
   }
 
   // ---------------------------------------------------------------- CLI tasks
 
   function setPipelineStatus(msg) {
     $("pipelineStatus").textContent = msg || "";
+    $("projectsStatus").textContent = msg || "";
   }
 
   function renderTask(data) {
@@ -748,13 +1088,15 @@
 
   async function onTaskFinished(t) {
     await loadProjects();
+    loadRuns().catch(() => {});
+    loadRecentRuns().catch(() => {});
     if (t.action === "ingest") {
       if (t.status === "succeeded" && t.result_job_id) {
         setPipelineStatus(`Ingested project ${t.result_job_id}. Next: Resume analysis.`);
         clearJobState();
         await loadJob();
       } else {
-        setPipelineStatus("Ingest did not finish — see the log above.");
+        setPipelineStatus(`Ingest ${t.status}${t.error ? `: ${t.error}` : ""} (open it under Recent runs).`);
       }
       return;
     }
@@ -762,7 +1104,9 @@
       await loadJob();
     }
     setPipelineStatus(
-      t.status === "succeeded" ? `${t.action} finished.` : `${t.action} ${t.status} — see the log above.`
+      t.status === "succeeded"
+        ? `${t.action} finished.`
+        : `${t.action} ${t.status}${t.error ? `: ${t.error}` : ""}`
     );
   }
 
@@ -842,6 +1186,7 @@
     if (state.job) state.job.title = data.title;
     document.title = `${data.title} · SmartNarrator`;
     $("finishStatus").textContent = "Project title saved.";
+    loadProjects().catch(() => {});
   }
 
   async function uploadZip(path, file) {
@@ -1374,6 +1719,7 @@
     return escapeHtml(s).replaceAll('"', "&quot;");
   }
 
+  $("tabProjects").onclick = () => setTab("projects");
   $("tabProof").onclick = () => setTab("proof");
   $("tabVoices").onclick = () => setTab("voices");
   $("tabFinishing").onclick = () => setTab("finishing");
@@ -1392,10 +1738,60 @@
   $("btnProjectsRefresh").onclick = () =>
     loadProjects().catch((err) => setStatus(String(err.message || err)));
   $("btnNewProject").onclick = () => {
-    setTab("pipeline");
+    setTab("projects");
+    $("ingestCard").scrollIntoView({ block: "center" });
     $("fileManuscript").focus();
     pollTasks();
   };
+  $("btnProjectsReload").onclick = () => {
+    loadProjects().catch((err) => setPipelineStatus(String(err.message || err)));
+    loadRecentRuns().catch(() => {});
+  };
+  $("showArchived").addEventListener("change", (ev) => {
+    state.showArchived = ev.target.checked;
+    renderProjectsTable();
+  });
+  $("projectsTable").addEventListener("click", (ev) => {
+    const act = ev.target.closest("button[data-act]");
+    if (act) {
+      act.closest("details").open = false;
+      const jobId = act.dataset.job;
+      const run = {
+        rename: () => renameProject(jobId),
+        archive: () => archiveProject(jobId, true),
+        unarchive: () => archiveProject(jobId, false),
+        delete: () => deleteProject(jobId),
+      }[act.dataset.act];
+      run().catch((err) => setPipelineStatus(String(err.message || err)));
+      return;
+    }
+    const btn = ev.target.closest("button[data-open]");
+    if (!btn) return;
+    openProject(btn.dataset.job, btn.dataset.open).catch((err) =>
+      setPipelineStatus(String(err.message || err))
+    );
+  });
+  document.addEventListener("click", (ev) => {
+    for (const d of document.querySelectorAll("details.row-menu[open]")) {
+      if (!d.contains(ev.target)) d.open = false;
+    }
+  });
+  for (const id of ["runHistory", "recentRuns"]) {
+    $(id).addEventListener("click", (ev) => {
+      const item = ev.target.closest("[data-run]");
+      if (item) openRun(item.dataset.run);
+    });
+  }
+  $("btnRunViewerClose").onclick = () => {
+    $("runViewer").hidden = true;
+  };
+  $("runViewer").addEventListener("click", (ev) => {
+    if (ev.target === $("runViewer")) $("runViewer").hidden = true;
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !$("runViewer").hidden) $("runViewer").hidden = true;
+    if (ev.key === "Escape" && state.dialogClose) state.dialogClose();
+  });
   $("btnIngest").onclick = () =>
     ingestManuscript().catch((err) => setPipelineStatus(String(err.message || err)));
   const taskButtons = {
@@ -1640,6 +2036,7 @@
       return;
     }
     if (ev.target.matches("input, textarea, select")) return;
+    if (!$("dialog").hidden || !$("runViewer").hidden) return;
     if (state.tab === "finishing") {
       if (ev.code === "ArrowLeft") {
         ev.preventDefault();
@@ -1666,15 +2063,16 @@
   withBusy(
     async () => {
       await loadProjects();
-      if (!state.activeJob) {
+      if (state.activeJob) {
+        await loadJob();
+      } else {
         clearJobState();
         render();
-        setTab("pipeline");
-        return;
       }
-      await loadJob();
+      setTab("projects");
+      await Promise.all([loadRuns(), loadRecentRuns()]).catch(() => {});
     },
-    { title: "Loading project…", detail: "Reading projects, beats and voice library." }
+    { title: "Loading projects…", detail: "Reading projects, beats and voice library." }
   )
     .catch((err) => setStatus(String(err.message || err)))
     .finally(() => pollTasks());

@@ -17,7 +17,7 @@ make check                     # python / uv / ffmpeg / LLM endpoint + models
 make run                       # Proof Studio at http://127.0.0.1:8765/
 ```
 
-`make run` opens the most recently active project under `work/` (or `JOB=<job_id>`). The header's project picker switches between jobs, and the **Pipeline** tab ingests a new manuscript (`.txt`/`.md`/`.epub`) and runs `resume`, `cast-voices`, `synth` and `master` through the CLI with live logs. Run `make help` for every target and variable.
+`make run` opens on the **Projects** page: every job under `work/` with its stage, progress bars, last activity and last run, plus a form to ingest a new manuscript (`.txt`/`.md`/`.epub`). Each row's **⋯** menu renames, archives (hidden from the list and from the startup default; nothing moves on disk) or deletes a project (removes `work/<job_id>/` after you type its title to confirm). **Open** loads a project into the Proof/Voices/Finishing tabs (the header picker switches too; `JOB=<job_id>` preselects one). The **Pipeline** tab runs `resume`, `cast-voices`, `synth` and `master` through the CLI with live logs, and keeps a run history per project (command, duration, exit code, a one-line failure reason, and the full log) in `work/<job_id>/runs.jsonl`. Run `make help` for every target and variable.
 
 ## Usage
 

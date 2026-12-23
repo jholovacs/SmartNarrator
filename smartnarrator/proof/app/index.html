@@ -23,7 +23,8 @@
       </label>
     </div>
     <nav class="tabs" role="tablist" aria-label="Studio views">
-      <button type="button" class="tab active" role="tab" id="tabProof" aria-selected="true" data-tab="proof">Proof</button>
+      <button type="button" class="tab active" role="tab" id="tabProjects" aria-selected="true" data-tab="projects">Projects<span id="projectsDot" class="task-dot attention-dot" hidden></span></button>
+      <button type="button" class="tab" role="tab" id="tabProof" aria-selected="false" data-tab="proof">Proof</button>
       <button type="button" class="tab" role="tab" id="tabVoices" aria-selected="false" data-tab="voices">Voices</button>
       <button type="button" class="tab" role="tab" id="tabFinishing" aria-selected="false" data-tab="finishing">Finishing</button>
       <button type="button" class="tab" role="tab" id="tabPipeline" aria-selected="false" data-tab="pipeline">Pipeline<span id="taskDot" class="task-dot" hidden></span></button>
@@ -35,7 +36,49 @@
     </div>
   </header>
 
-  <section id="viewProof" class="view layout" role="tabpanel" aria-labelledby="tabProof">
+  <section id="viewProjects" class="view finishing-view" role="tabpanel" aria-labelledby="tabProjects">
+    <div class="finish-panel projects-panel">
+      <header class="finish-intro">
+        <div class="task-head">
+          <h2>Projects</h2>
+          <button type="button" id="btnProjectsReload" class="icon-btn" title="Refresh">&#x21bb; Refresh</button>
+        </div>
+        <p class="hint">Every manuscript under <code id="workDirLabel">work/</code>. Open a project to proof, cast and finish it.</p>
+      </header>
+
+      <section id="emptyState" class="finish-card empty-state" hidden>
+        <h3>No projects yet</h3>
+        <p class="hint">Nothing was found there yet. Ingest a manuscript below to create your first project.</p>
+      </section>
+
+      <section class="finish-card" id="projectsCard">
+        <div class="task-head">
+          <h3>All projects</h3>
+          <label class="check" id="archivedToggle" hidden><input type="checkbox" id="showArchived" /> <span id="archivedLabel">Show archived</span></label>
+        </div>
+        <div id="projectsTable" class="projects-table"></div>
+      </section>
+
+      <section class="finish-card" id="ingestCard">
+        <h3>New project &middot; Ingest manuscript</h3>
+        <p class="hint">.txt, .md or .epub. Re-ingesting identical bytes reuses the existing project.</p>
+        <div class="row">
+          <input type="file" id="fileManuscript" accept=".txt,.md,.epub,text/plain,text/markdown,application/epub+zip" />
+          <input type="text" id="ingestTitle" placeholder="Title (optional)" />
+          <button type="button" id="btnIngest" class="primary">Ingest</button>
+        </div>
+      </section>
+
+      <section class="finish-card">
+        <h3>Recent runs</h3>
+        <p class="hint">Latest commands across all projects, including failed ingests that never produced a project.</p>
+        <div id="recentRuns" class="run-list"><p class="hint">No runs yet.</p></div>
+      </section>
+      <p id="projectsStatus" class="status"></p>
+    </div>
+  </section>
+
+  <section id="viewProof" class="view layout" role="tabpanel" aria-labelledby="tabProof" hidden>
     <aside class="rail">
       <div class="rail-head">
         <h2>Beats</h2>
@@ -227,23 +270,8 @@
     <div class="finish-panel">
       <header class="finish-intro">
         <h2>Pipeline</h2>
-        <p class="hint">Runs the same <code>smartnarrator</code> CLI commands in the background. One command runs at a time; the studio stays usable while it works.</p>
+        <p class="hint">Runs the same <code>smartnarrator</code> CLI commands for the active project in the background. One command runs at a time; the studio stays usable while it works.</p>
       </header>
-
-      <section id="emptyState" class="finish-card empty-state" hidden>
-        <h3>No projects yet</h3>
-        <p class="hint">Nothing was found under <code id="workDirLabel">work/</code>. Ingest a manuscript below to create your first project.</p>
-      </section>
-
-      <section class="finish-card" id="ingestCard">
-        <h3>New project &middot; Ingest manuscript</h3>
-        <p class="hint">.txt, .md or .epub. Re-ingesting identical bytes reuses the existing project.</p>
-        <div class="row">
-          <input type="file" id="fileManuscript" accept=".txt,.md,.epub,text/plain,text/markdown,application/epub+zip" />
-          <input type="text" id="ingestTitle" placeholder="Title (optional)" />
-          <button type="button" id="btnIngest" class="primary">Ingest</button>
-        </div>
-      </section>
 
       <section class="finish-card">
         <h3>Active project</h3>
@@ -269,9 +297,40 @@
         <h3 class="events-head">Recent events</h3>
         <pre id="eventsLog" class="script-preview task-log events-log">&mdash;</pre>
       </section>
+      <section class="finish-card">
+        <h3>Run history</h3>
+        <p class="hint">Every command run from the studio for this project, newest first. Click a run to read its full log.</p>
+        <div id="runHistory" class="run-list"><p class="hint">No runs yet.</p></div>
+      </section>
       <p id="pipelineStatus" class="status"></p>
     </div>
   </section>
+
+  <div id="runViewer" class="busy-modal run-viewer" hidden>
+    <div class="busy-card run-viewer-card" role="dialog" aria-modal="true" aria-labelledby="runViewerTitle">
+      <div class="task-head">
+        <h2 id="runViewerTitle">Run log</h2>
+        <button type="button" id="btnRunViewerClose">Close</button>
+      </div>
+      <p id="runViewerMeta" class="hint"></p>
+      <pre id="runViewerLog" class="script-preview task-log"></pre>
+    </div>
+  </div>
+
+  <div id="dialog" class="busy-modal run-viewer" hidden>
+    <form id="dialogForm" class="busy-card dialog-card" role="dialog" aria-modal="true" aria-labelledby="dialogTitle">
+      <h2 id="dialogTitle">Confirm</h2>
+      <div id="dialogBody" class="dialog-body"></div>
+      <label id="dialogInputWrap" class="dialog-input" hidden>
+        <span id="dialogInputLabel"></span>
+        <input type="text" id="dialogInput" autocomplete="off" spellcheck="false" />
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="dialogCancel">Cancel</button>
+        <button type="submit" id="dialogOk" class="primary">OK</button>
+      </div>
+    </form>
+  </div>
 
   <div id="busyModal" class="busy-modal" hidden aria-live="assertive" aria-busy="true">
     <div class="busy-card" role="dialog" aria-modal="true" aria-labelledby="busyTitle">

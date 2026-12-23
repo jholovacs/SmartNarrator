@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -21,6 +22,10 @@ ACTIONS = ("ingest", "resume", "cast-voices", "synth", "master")
 INGEST_SUFFIXES = (".txt", ".md", ".epub")
 _TAIL_MAX = 4000
 _JOB_ID_RE = re.compile(r'"job_id"\s*:\s*"([^"]+)"')
+RUNS_FILE = "runs.jsonl"
+LOG_DIR = "_ui_logs"
+_EXC_LINE_RE = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt|Warning)\b.*")
+_PROBLEM_RE = re.compile(r"error|failed|refused|timed out|timeout|cannot|not found", re.I)
 
 
 class TaskError(ValueError):
@@ -60,6 +65,7 @@ class CliTask:
             "ended_at": self.ended_at,
             "result_job_id": self.result_job_id,
             "log_path": str(self.log_path),
+            "error": summarize_failure(lines, self.status),
             "line_count": len(lines),
             "tail": lines[-tail:] if tail > 0 else [],
         }
@@ -83,6 +89,69 @@ def tail_events(job_dir: Path, limit: int = 30) -> list[str]:
     if size > 96 * 1024 and lines:
         lines = lines[1:]
     return lines[-limit:]
+
+
+def summarize_failure(lines: list[str], status: str) -> str:
+    """One readable line explaining why a run did not succeed ('' on success)."""
+    if status in ("succeeded", "running"):
+        return ""
+    if status == "cancelled":
+        return "Cancelled from the studio"
+    kept = [ln.rstrip() for ln in lines if ln.strip()]
+    for ln in reversed(kept):
+        if _EXC_LINE_RE.match(ln):  # unindented final line of a traceback
+            return ln[:300]
+    for ln in reversed(kept):
+        if _PROBLEM_RE.search(ln):
+            return ln.strip()[:300]
+    return kept[-1].strip()[:300] if kept else "no output"
+
+
+def _duration_s(started: str | None, ended: str | None) -> float | None:
+    try:
+        a = datetime.fromisoformat(str(started).replace("Z", "+00:00"))
+        b = datetime.fromisoformat(str(ended).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, (b - a).total_seconds())
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def read_runs(path: Path, limit: int = 50) -> list[dict[str, Any]]:
+    """Newest-first run records from a runs.jsonl (unreadable lines are skipped)."""
+    if not path.is_file() or limit <= 0:
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out[::-1][:limit]
+
+
+def read_run_log(work_root: Path, name: str, tail: int = 2000) -> dict[str, Any]:
+    """Contents (tail) of one UI run log; `name` must be a bare file name in _ui_logs."""
+    if not name or Path(name).name != name or not name.endswith(".log"):
+        raise TaskError("invalid log name")
+    path = work_root / LOG_DIR / name
+    if not path.is_file():
+        raise TaskError(f"log not found: {name}")
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return {
+        "name": name,
+        "path": str(path),
+        "line_count": len(lines),
+        "truncated": len(lines) > tail,
+        "lines": lines[-tail:] if tail > 0 else [],
+    }
 
 
 class CliTaskRunner:
@@ -169,7 +238,7 @@ class CliTaskRunner:
                 )
             task_id = new_id()
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            log_dir = self.work_root / "_ui_logs"
+            log_dir = self.work_root / LOG_DIR
             log_dir.mkdir(parents=True, exist_ok=True)
             task = CliTask(
                 id=task_id,
@@ -213,18 +282,48 @@ class CliTaskRunner:
         with self._lock:
             task.returncode = code
             task.ended_at = utc_now()
-            if task.cancelled:
-                task.status = "cancelled"
-            else:
-                task.status = "succeeded" if code == 0 else "failed"
-            if task.action == "ingest" and task.status == "succeeded":
+            status = "cancelled" if task.cancelled else ("succeeded" if code == 0 else "failed")
+            if task.action == "ingest" and status == "succeeded":
                 matches = _JOB_ID_RE.findall("\n".join(task.lines))
                 task.result_job_id = matches[-1] if matches else None
+            self._record_run(task, status)
+            task.status = status  # last, so waiters see a fully recorded run
         if self.on_finish is not None:
             try:
                 self.on_finish(task)
             except Exception:  # noqa: BLE001 - never kill the pump thread
                 pass
+
+    def _record_run(self, task: CliTask, status: str) -> None:
+        """Persist one finished run: per-project runs.jsonl plus a global one."""
+        job_id = task.job_id or task.result_job_id
+        record = {
+            "id": task.id,
+            "action": task.action,
+            "job_id": job_id,
+            "command": " ".join(_display_arg(a) for a in task.argv[3:]),
+            "status": status,
+            "returncode": task.returncode,
+            "started_at": task.started_at,
+            "ended_at": task.ended_at,
+            "duration_s": _duration_s(task.started_at, task.ended_at),
+            "log_name": task.log_path.name,
+            "error": summarize_failure(list(task.lines), status),
+        }
+        try:
+            _append_jsonl(self.work_root / LOG_DIR / RUNS_FILE, record)
+            if job_id and (self.work_root / job_id).is_dir():
+                _append_jsonl(self.work_root / job_id / RUNS_FILE, record)
+        except OSError:
+            pass  # history is best-effort; never fail the run over it
+
+    def running_job(self) -> str | None:
+        """Project id of the running task (None when idle or ingesting)."""
+        with self._lock:
+            task = self._current
+            if task is None or task.status != "running":
+                return None
+            return task.job_id
 
     def cancel(self) -> bool:
         with self._lock:

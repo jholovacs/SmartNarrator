@@ -487,3 +487,216 @@ def test_ui_ingest_runs_cli_and_activates_new_project(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ---------------------------------------------------------------- run history
+
+
+def test_summarize_failure_picks_the_useful_line() -> None:
+    from smartnarrator.proof.tasks import summarize_failure
+
+    tb = ["Traceback (most recent call last):", '  File "x.py", line 3, in <module>', "ValueError: boom"]
+    assert summarize_failure(["start", *tb], "failed") == "ValueError: boom"
+    assert "refused" in summarize_failure(["ok", "connection refused by host", "done"], "failed")
+    assert summarize_failure(["a", "b"], "failed") == "b"
+    assert summarize_failure([], "failed") == "no output"
+    assert summarize_failure(["x"], "succeeded") == ""
+    assert summarize_failure(["x"], "running") == ""
+    assert "Cancelled" in summarize_failure(["x"], "cancelled")
+
+
+def test_project_stage_labels() -> None:
+    from smartnarrator.proof.service import _project_stage
+
+    assert _project_stage("completed", 9, 9, 0, 5, 5, 5) == "Mastered"
+    assert _project_stage("pending", 0, 0, 0, 0, 0, 0) == "Ingested"
+    assert _project_stage("partial", 4, 3, 1, 0, 0, 0).startswith("Analysis: 1 chunk")
+    assert _project_stage("running", 4, 0, 0, 0, 0, 0) == "Needs analysis"
+    assert _project_stage("running", 4, 2, 0, 0, 0, 0) == "Analyzing (2/4)"
+    assert _project_stage("awaiting_review", 4, 4, 0, 10, 0, 0) == "Ready to cast & synth"
+    assert _project_stage("awaiting_review", 4, 4, 0, 10, 6, 0) == "Synthesizing (6/10)"
+    assert _project_stage("awaiting_review", 4, 4, 0, 10, 10, 3) == "Proofing (3/10)"
+    assert _project_stage("awaiting_review", 4, 4, 0, 10, 10, 10) == "Ready to master"
+
+
+def test_run_history_records_failures_and_serves_logs(tmp_path: Path) -> None:
+    from smartnarrator.proof.server import ProofHandler
+
+    first, work = _seed(tmp_path)
+    server, base = _start_server(None, work)
+    try:
+        code, projects = _call(base, "/api/projects")
+        summary = next(p for p in projects["projects"] if p["job_id"] == first)
+        assert summary["last_run"] is None and summary["needs_attention"] is False
+        assert summary["stage"]
+
+        # A run against this project that fails (unknown action arguments make the CLI exit non-zero).
+        code, data = _call(base, "/api/tasks", {"action": "resume", "job_id": first, "options": {}})
+        assert code == 200
+        task = ProofHandler.tasks.wait(timeout=120)
+        assert task is not None and task.status in {"failed", "succeeded"}
+
+        code, runs = _call(base, f"/api/runs?job_id={first}")
+        assert code == 200 and len(runs["runs"]) == 1
+        rec = runs["runs"][0]
+        assert rec["id"] == task.id and rec["action"] == "resume" and rec["job_id"] == first
+        assert rec["status"] == task.status and rec["log_name"].endswith(".log")
+        assert rec["duration_s"] is not None and rec["duration_s"] >= 0
+        if task.status == "failed":
+            assert rec["error"]
+
+        code, glob = _call(base, "/api/runs?limit=5")
+        assert [r["id"] for r in glob["runs"]][:1] == [task.id]
+
+        code, log = _call(base, "/api/runs/log?name=" + rec["log_name"])
+        assert code == 200 and log["lines"][0].startswith("$ ")
+
+        # The log endpoint only serves files from _ui_logs.
+        for bad in ("../pipeline.db", "..%2Fsecret.log", "nope.log", ""):
+            code, err = _call(base, "/api/runs/log?name=" + bad)
+            assert code == 400 and err["ok"] is False
+        code, err = _call(base, "/api/runs?job_id=..%2F..")
+        assert code == 400
+
+        # The project summary carries its latest run.
+        code, projects = _call(base, "/api/projects")
+        summary = next(p for p in projects["projects"] if p["job_id"] == first)
+        assert summary["last_run"]["id"] == task.id
+        assert summary["needs_attention"] is (task.status == "failed")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_failed_ingest_without_project_is_still_recorded(tmp_path: Path) -> None:
+    import urllib.request
+
+    from smartnarrator.proof.server import ProofHandler
+
+    work = tmp_path / "work"
+    server, base = _start_server(None, work)
+    try:
+        # An .epub that is not a real epub: ingest fails before any project exists.
+        req = urllib.request.Request(
+            base + "/api/projects/ingest",
+            data=b"definitely not a zip",
+            method="POST",
+            headers={"Content-Type": "application/octet-stream", "X-Filename": "broken.epub"},
+        )
+        urllib.request.urlopen(req, timeout=10).read()
+        task = ProofHandler.tasks.wait(timeout=120)
+        assert task is not None and task.status == "failed"
+        code, glob = _call(base, "/api/runs")
+        assert len(glob["runs"]) == 1
+        rec = glob["runs"][0]
+        assert rec["status"] == "failed" and rec["job_id"] is None and rec["error"]
+        assert (work / "_ui_logs" / rec["log_name"]).is_file()
+        # No project directory was created for it.
+        code, projects = _call(base, "/api/projects")
+        assert projects["projects"] == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------- rename / archive / delete
+
+
+def test_rename_archive_and_delete_projects(tmp_path: Path) -> None:
+    import time
+
+    first, work = _seed(tmp_path)
+    second = _ingest_second(work, tmp_path)
+    now = time.time()
+    _set_activity(work, first, now)
+    _set_activity(work, second, now - 600)
+
+    server, base = _start_server(None, work)
+    try:
+        # rename
+        code, data = _call(base, "/api/projects/rename", {"job_id": second, "title": "  Renamed  "})
+        assert code == 200
+        assert {p["job_id"]: p["title"] for p in data["projects"]}[second] == "Renamed"
+        code, data = _call(base, "/api/projects/rename", {"job_id": second, "title": " "})
+        assert code == 400
+
+        # archive the active project: it stays active and listed, flagged archived
+        code, data = _call(base, "/api/projects/archive", {"job_id": first, "archived": True})
+        assert code == 200 and data["active"] == first
+        flags = {p["job_id"]: p["archived"] for p in data["projects"]}
+        assert flags == {first: True, second: False}
+        assert (work / first / "archived.json").is_file()
+        assert (work / first / "pipeline.db").is_file()  # nothing moved
+        from smartnarrator.proof.service import default_project_id, list_projects
+
+        assert default_project_id(work_dir=work) == second
+        assert [p["job_id"] for p in list_projects(work_dir=work, include_archived=False)] == [second]
+        # unarchive
+        code, data = _call(base, "/api/projects/archive", {"job_id": first, "archived": False})
+        assert not (work / first / "archived.json").exists()
+        assert all(not p["archived"] for p in data["projects"])
+
+        # disk usage for the confirmation dialog
+        code, info = _call(base, f"/api/projects/info?job_id={second}")
+        assert code == 200 and info["files"] >= 2 and info["bytes"] > 0
+
+        # delete needs the job id as confirmation
+        code, err = _call(base, "/api/projects/delete", {"job_id": first, "confirm": "yes"})
+        assert code == 400 and "not confirmed" in err["error"]
+        assert (work / first).is_dir()
+
+        # deleting the active project switches to the next one
+        code, data = _call(base, "/api/projects/delete", {"job_id": first, "confirm": first})
+        assert code == 200 and data["result"]["deleted"] is True
+        assert not (work / first).exists()
+        assert data["active"] == second
+        assert [p["job_id"] for p in data["projects"]] == [second]
+        code, job = _call(base, "/api/job")
+        assert job["job_id"] == second
+
+        code, err = _call(base, "/api/projects/delete", {"job_id": first, "confirm": first})
+        assert code == 400 and "unknown project" in err["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_project_actions_reject_paths_outside_work(tmp_path: Path) -> None:
+    from smartnarrator.proof.service import ProofError, delete_project, project_dir
+
+    first, work = _seed(tmp_path)
+    outside = tmp_path / "precious"
+    outside.mkdir()
+    (outside / "pipeline.db").write_text("x", encoding="utf-8")
+    for bad in ("../precious", "..", "_ui_logs", "_uploads", "", ".", f"{first}/../../precious"):
+        with pytest.raises(ProofError):
+            project_dir(bad, work_dir=work)
+        with pytest.raises(ProofError):
+            delete_project(bad, bad, work_dir=work)
+    assert (outside / "pipeline.db").is_file()
+
+
+def test_delete_refused_while_a_command_runs_for_that_project(tmp_path: Path) -> None:
+    from smartnarrator.proof.server import ProofHandler
+    from smartnarrator.proof.tasks import CliTaskRunner
+
+    first, work = _seed(tmp_path)
+    server, base = _start_server(None, work)
+    try:
+        import sys
+
+        runner = CliTaskRunner(work_root=work, work_dir=str(work))
+        ProofHandler.tasks = runner
+        # A long-lived stand-in process registered as a "resume" of this project.
+        runner.build_argv = lambda *a, **k: [sys.executable, "-c", "import time; time.sleep(30)"]  # type: ignore[method-assign]
+        runner.start("resume", job_id=first)
+        try:
+            code, err = _call(base, "/api/projects/delete", {"job_id": first, "confirm": first})
+            assert code == 409 and "still running" in err["error"]
+            assert (work / first).is_dir()
+        finally:
+            runner.cancel()
+            runner.wait(timeout=30)
+    finally:
+        server.shutdown()
+        server.server_close()

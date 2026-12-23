@@ -15,17 +15,21 @@ from urllib.parse import parse_qs, unquote, urlparse
 from smartnarrator.proof import agent as proof_agent
 from smartnarrator.proof import service as proof_service
 from smartnarrator.proof.tasks import (
+    LOG_DIR,
+    RUNS_FILE,
     INGEST_SUFFIXES,
     CliTask,
     CliTaskRunner,
     TaskBusy,
     TaskError,
+    read_run_log,
+    read_runs,
     tail_events,
 )
 
 APP_DIR = Path(__file__).with_name("app")
 # Endpoints that work without an active project.
-_PROJECT_FREE_PREFIXES = ("/api/projects", "/api/tasks", "/api/import/project")
+_PROJECT_FREE_PREFIXES = ("/api/projects", "/api/tasks", "/api/runs", "/api/import/project")
 _MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 
@@ -113,6 +117,28 @@ class ProofHandler(BaseHTTPRequestHandler):
         if path == "/api/projects":
             self._json(200, self._projects_payload())
             return True
+        if path == "/api/projects/info":
+            job_id = (qs.get("job_id") or [""])[0]
+            self._json(200, {"ok": True, **proof_service.project_disk_usage(job_id, **self._kwargs())})
+            return True
+        if path == "/api/runs":
+            # Finished CLI runs, newest first: one project's, or every run (job_id omitted).
+            job_id = (qs.get("job_id") or [""])[0].strip()
+            limit = max(1, min(200, int((qs.get("limit") or ["30"])[0] or 30)))
+            root = self._work_root()
+            if job_id:
+                if Path(job_id).name != job_id:
+                    raise proof_service.ProofError("invalid job_id")
+                runs = read_runs(root / job_id / RUNS_FILE, limit)
+            else:
+                runs = read_runs(root / LOG_DIR / RUNS_FILE, limit)
+            self._json(200, {"ok": True, "job_id": job_id or None, "runs": runs})
+            return True
+        if path == "/api/runs/log":
+            name = (qs.get("name") or [""])[0]
+            tail = max(1, min(20000, int((qs.get("tail") or ["2000"])[0] or 2000)))
+            self._json(200, {"ok": True, **read_run_log(self._work_root(), name, tail)})
+            return True
         if path == "/api/tasks/current":
             tail = int((qs.get("tail") or ["200"])[0] or 200)
             events = []
@@ -142,6 +168,33 @@ class ProofHandler(BaseHTTPRequestHandler):
                 raise proof_service.ProofError(f"unknown project: {job_id or '(empty)'}")
             ProofHandler.job_id = job_id
             self._json(200, self._projects_payload())
+            return True
+        if path == "/api/projects/rename":
+            body = self._read_json()
+            result = proof_service.rename_project(
+                str(body.get("job_id") or ""), str(body.get("title") or ""), **self._kwargs()
+            )
+            self._json(200, {**self._projects_payload(), "result": result})
+            return True
+        if path == "/api/projects/archive":
+            body = self._read_json()
+            result = proof_service.set_project_archived(
+                str(body.get("job_id") or ""), bool(body.get("archived", True)), **self._kwargs()
+            )
+            self._json(200, {**self._projects_payload(), "result": result})
+            return True
+        if path == "/api/projects/delete":
+            body = self._read_json()
+            job_id = str(body.get("job_id") or "")
+            runner = ProofHandler.tasks
+            if runner is not None and runner.running_job() == job_id:
+                raise TaskBusy("a command is still running for this project; cancel it first")
+            result = proof_service.delete_project(
+                job_id, str(body.get("confirm") or ""), **self._kwargs()
+            )
+            if ProofHandler.job_id == job_id:
+                ProofHandler.job_id = proof_service.default_project_id(**self._kwargs()) or ""
+            self._json(200, {**self._projects_payload(), "result": result})
             return True
         if path == "/api/projects/ingest":
             name = Path(unquote(self.headers.get("X-Filename") or "")).name
@@ -292,7 +345,7 @@ class ProofHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._json(404, {"ok": False, "error": "not found"})
-        except proof_service.ProofError as exc:
+        except (proof_service.ProofError, TaskError) as exc:
             self._json(400, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
@@ -313,7 +366,7 @@ class ProofHandler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, **result})
                 return
             self._json(404, {"ok": False, "error": "not found"})
-        except proof_service.ProofError as exc:
+        except (proof_service.ProofError, TaskError) as exc:
             self._json(400, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
@@ -569,8 +622,8 @@ def make_proof_server(
     """
     kw = {"config_path": config_path, "work_dir": work_dir}
     projects = proof_service.list_projects(**kw)
-    if not job_id and projects:
-        job_id = projects[0]["job_id"]
+    if not job_id:
+        job_id = proof_service.default_project_id(**kw)
     if job_id:
         try:
             proof_service.ensure_awaiting_proof(job_id, **kw)
