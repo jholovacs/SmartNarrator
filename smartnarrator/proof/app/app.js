@@ -51,6 +51,12 @@
     dryIndex: 0,
     dryPlaying: false,
     dryPaused: false,
+    projects: [],
+    activeJob: null,
+    workDir: "",
+    taskTimer: null,
+    taskSeenId: null,
+    taskSeenStatus: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -146,10 +152,12 @@
     $("viewProof").hidden = name !== "proof";
     $("viewVoices").hidden = name !== "voices";
     $("viewFinishing").hidden = name !== "finishing";
+    $("viewPipeline").hidden = name !== "pipeline";
     for (const [id, tab] of [
       ["tabProof", "proof"],
       ["tabVoices", "voices"],
       ["tabFinishing", "finishing"],
+      ["tabPipeline", "pipeline"],
     ]) {
       const on = name === tab;
       $(id).classList.toggle("active", on);
@@ -539,7 +547,16 @@
   }
 
   function fillInspector(beat) {
-    if (!beat) return;
+    if (!beat) {
+      state.suppressAutosave = true;
+      for (const id of ["beatType", "speakerChip", "moodChip", "lineText", "sourceContext"]) {
+        $(id).textContent = "";
+      }
+      $("ttsText").value = "";
+      $("moodInput").value = "";
+      state.suppressAutosave = false;
+      return;
+    }
     state.suppressAutosave = true;
     $("beatType").textContent = beat.beat_type || "";
     $("speakerChip").textContent = beat.speaker?.canonical_name || beat.speaker_label || "?";
@@ -564,7 +581,29 @@
     if (state.tab === "finishing") updateFinishingPanel();
   }
 
+  function clearJobState() {
+    stopDryRun();
+    player.removeAttribute("src");
+    state.job = null;
+    state.beats = [];
+    state.cast = [];
+    state.index = 0;
+    state.scriptText = "";
+    $("scriptPreview").textContent = "Generate a script to preview it here.";
+    $("buildAudioStatus").textContent = "";
+    $("buildBookStatus").textContent = "";
+    $("linkAudiobook").hidden = true;
+    $("titleInput").value = "";
+    setFinishStatus("");
+  }
+
   async function loadJob() {
+    if (!state.activeJob) {
+      clearJobState();
+      render();
+      setStatus("No project selected — use the project menu or Pipeline → New project.");
+      return;
+    }
     setStatus("Loading…");
     await api("/api/ready", { method: "POST", body: "{}" });
     const [data, voices] = await Promise.all([api("/api/job"), api("/api/voices")]);
@@ -586,7 +625,207 @@
       if (state.index < 0) state.index = 0;
     }
     render();
-    setStatus("");
+    setStatus(
+      state.beats.length
+        ? ""
+        : "No beats yet — run “Resume analysis” on the Pipeline tab to analyze this manuscript."
+    );
+  }
+
+  // ---------------------------------------------------------------- projects
+
+  function projectProgress(p) {
+    const parts = [p.status];
+    if (p.chapter_count) parts.push(`${p.chapter_count} ch`);
+    if (p.beat_count) {
+      parts.push(`${p.beats_proof_ok}/${p.beat_count} beats OK`);
+      parts.push(`${p.beats_synthesized}/${p.beat_count} audio`);
+    } else if (p.chunk_count) {
+      parts.push(`${p.chunks_analyzed}/${p.chunk_count} chunks analyzed`);
+    }
+    return parts.join(" · ");
+  }
+
+  function renderProjects() {
+    const sel = $("projectSelect");
+    sel.innerHTML = "";
+    if (!state.projects.length) {
+      const opt = document.createElement("option");
+      opt.textContent = "(no projects yet)";
+      opt.value = "";
+      sel.appendChild(opt);
+      sel.disabled = true;
+    } else {
+      sel.disabled = false;
+      for (const p of state.projects) {
+        const opt = document.createElement("option");
+        opt.value = p.job_id;
+        opt.textContent = `${p.title || "Untitled"} — ${projectProgress(p)} — ${p.job_id}`;
+        opt.title = p.job_id;
+        sel.appendChild(opt);
+      }
+      sel.value = state.activeJob || "";
+    }
+    $("emptyState").hidden = state.projects.length > 0;
+    $("workDirLabel").textContent = state.workDir || "work/";
+    const active = state.projects.find((p) => p.job_id === state.activeJob);
+    $("pipelineProjectLabel").textContent = active
+      ? `${active.title || "Untitled"} · ${projectProgress(active)}`
+      : "No project selected";
+  }
+
+  async function loadProjects() {
+    const data = await api("/api/projects");
+    state.projects = data.projects || [];
+    state.activeJob = data.active || null;
+    state.workDir = data.work_dir || "";
+    renderProjects();
+    return data;
+  }
+
+  async function switchProject(jobId) {
+    if (!jobId || jobId === state.activeJob) return;
+    const data = await api("/api/projects/select", {
+      method: "POST",
+      body: JSON.stringify({ job_id: jobId }),
+    });
+    state.projects = data.projects || state.projects;
+    state.activeJob = data.active;
+    renderProjects();
+    clearJobState();
+    await loadJob();
+    pollTasks();
+  }
+
+  // ---------------------------------------------------------------- CLI tasks
+
+  function setPipelineStatus(msg) {
+    $("pipelineStatus").textContent = msg || "";
+  }
+
+  function renderTask(data) {
+    const t = data.current;
+    const running = Boolean(data.running);
+    $("taskDot").hidden = !running;
+    $("btnTaskCancel").disabled = !running;
+    for (const id of ["btnTaskResume", "btnTaskCast", "btnTaskSynth", "btnTaskMaster"]) {
+      $(id).disabled = running || !state.activeJob;
+    }
+    $("btnIngest").disabled = running;
+    const label = $("taskLabel");
+    label.classList.remove("task-failed", "task-ok");
+    if (!t) {
+      label.textContent = "Idle";
+      $("taskCommand").textContent = "";
+    } else {
+      const when = t.ended_at ? ` · ended ${t.ended_at}` : ` · started ${t.started_at}`;
+      const code = t.returncode === null || t.returncode === undefined ? "" : ` (exit ${t.returncode})`;
+      label.textContent = `${t.action}: ${t.status}${code}${when}`;
+      if (t.status === "failed" || t.status === "cancelled") label.classList.add("task-failed");
+      if (t.status === "succeeded") label.classList.add("task-ok");
+      $("taskCommand").textContent = `smartnarrator ${t.command}  ·  log: ${t.log_path}`;
+      const log = $("taskLog");
+      const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+      log.textContent = (t.tail || []).join("\n") || "(no output yet)";
+      if (nearBottom) log.scrollTop = log.scrollHeight;
+    }
+    $("eventsLog").textContent = (data.events || [])
+      .map((line) => {
+        try {
+          const ev = JSON.parse(line);
+          const d = ev.detail || {};
+          const extra = d.event ? ` ${d.event}` : "";
+          const why = d.reason ? ` (${d.reason})` : "";
+          return `${ev.ts}  ${ev.entity_type}:${String(ev.entity_id).slice(-6)}  ${
+            ev.from_status || ""
+          }→${ev.to_status}${extra}${why}`;
+        } catch {
+          return line;
+        }
+      })
+      .join("\n") || "—";
+  }
+
+  async function onTaskFinished(t) {
+    await loadProjects();
+    if (t.action === "ingest") {
+      if (t.status === "succeeded" && t.result_job_id) {
+        setPipelineStatus(`Ingested project ${t.result_job_id}. Next: Resume analysis.`);
+        clearJobState();
+        await loadJob();
+      } else {
+        setPipelineStatus("Ingest did not finish — see the log above.");
+      }
+      return;
+    }
+    if (t.job_id && t.job_id === state.activeJob && !state.busy) {
+      await loadJob();
+    }
+    setPipelineStatus(
+      t.status === "succeeded" ? `${t.action} finished.` : `${t.action} ${t.status} — see the log above.`
+    );
+  }
+
+  async function pollTasks() {
+    if (state.taskTimer) {
+      clearTimeout(state.taskTimer);
+      state.taskTimer = null;
+    }
+    let data;
+    try {
+      data = await api("/api/tasks/current?tail=200&events=30");
+    } catch (err) {
+      setPipelineStatus(String(err.message || err));
+      state.taskTimer = setTimeout(pollTasks, 4000);
+      return;
+    }
+    renderTask(data);
+    const t = data.current;
+    if (t) {
+      const changed = t.id !== state.taskSeenId || t.status !== state.taskSeenStatus;
+      const wasRunning = state.taskSeenId === t.id && state.taskSeenStatus === "running";
+      state.taskSeenId = t.id;
+      state.taskSeenStatus = t.status;
+      if (changed && wasRunning && t.status !== "running") {
+        await onTaskFinished(t).catch((err) => setPipelineStatus(String(err.message || err)));
+      }
+    }
+    if (data.running) state.taskTimer = setTimeout(pollTasks, 1500);
+  }
+
+  async function startTask(action, options = {}) {
+    const data = await api("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify({ action, options }),
+    });
+    state.taskSeenId = data.task.id;
+    state.taskSeenStatus = "running";
+    setPipelineStatus(`Started: smartnarrator ${data.task.command}`);
+    await pollTasks();
+  }
+
+  async function ingestManuscript() {
+    const file = $("fileManuscript").files?.[0];
+    if (!file) {
+      setPipelineStatus("Choose a .txt, .md or .epub manuscript first.");
+      return;
+    }
+    const res = await fetch("/api/projects/ingest", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Filename": encodeURIComponent(file.name),
+        "X-Title": encodeURIComponent(($("ingestTitle").value || "").trim()),
+      },
+      body: file,
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) throw new Error(data.error || res.statusText);
+    state.taskSeenId = data.task.id;
+    state.taskSeenStatus = "running";
+    setPipelineStatus(`Ingesting ${file.name}…`);
+    $("fileManuscript").value = "";
+    await pollTasks();
   }
 
   async function saveTitle() {
@@ -1138,6 +1377,40 @@
   $("tabProof").onclick = () => setTab("proof");
   $("tabVoices").onclick = () => setTab("voices");
   $("tabFinishing").onclick = () => setTab("finishing");
+  $("tabPipeline").onclick = () => {
+    setTab("pipeline");
+    pollTasks();
+  };
+
+  $("projectSelect").addEventListener("change", (ev) => {
+    const jobId = ev.target.value;
+    withBusy(() => switchProject(jobId), {
+      title: "Switching project…",
+      detail: "Loading beats, cast, and voices for the selected project.",
+    }).finally(() => renderProjects());
+  });
+  $("btnProjectsRefresh").onclick = () =>
+    loadProjects().catch((err) => setStatus(String(err.message || err)));
+  $("btnNewProject").onclick = () => {
+    setTab("pipeline");
+    $("fileManuscript").focus();
+    pollTasks();
+  };
+  $("btnIngest").onclick = () =>
+    ingestManuscript().catch((err) => setPipelineStatus(String(err.message || err)));
+  const taskButtons = {
+    btnTaskResume: () => startTask("resume"),
+    btnTaskCast: () => startTask("cast-voices", { dry_run: $("castDryRun").checked }),
+    btnTaskSynth: () => startTask("synth"),
+    btnTaskMaster: () => startTask("master", { skip_proof: $("masterSkipProof").checked }),
+  };
+  for (const [id, run] of Object.entries(taskButtons)) {
+    $(id).onclick = () => run().catch((err) => setPipelineStatus(String(err.message || err)));
+  }
+  $("btnTaskCancel").onclick = () =>
+    api("/api/tasks/cancel", { method: "POST", body: "{}" })
+      .then(() => pollTasks())
+      .catch((err) => setPipelineStatus(String(err.message || err)));
 
   $("titleInput").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
@@ -1390,9 +1663,19 @@
     else if (ev.key.toLowerCase() === "o") withBusy(markOk, { title: "Marking OK…" });
   });
 
-  // Ensure patch_beat accepts pause_after — already supported by service.
   withBusy(
-    () => loadJob(),
-    { title: "Loading job…", detail: "Reading beats and voice library." }
-  ).catch((err) => setStatus(String(err.message || err)));
+    async () => {
+      await loadProjects();
+      if (!state.activeJob) {
+        clearJobState();
+        render();
+        setTab("pipeline");
+        return;
+      }
+      await loadJob();
+    },
+    { title: "Loading project…", detail: "Reading projects, beats and voice library." }
+  )
+    .catch((err) => setStatus(String(err.message || err)))
+    .finally(() => pollTasks());
 })();

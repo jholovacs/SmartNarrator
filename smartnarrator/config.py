@@ -24,6 +24,8 @@ class LlmConfig:
     json_mode: str = "json_object"
     timeout_s: float = 120.0
     max_retries: int = 3
+    # Sent as a Bearer token when non-empty (Ollama ignores it; hosted APIs need it).
+    api_key: str = ""
 
     def __post_init__(self) -> None:
         temp = min(0.1, max(0.0, float(self.temperature)))

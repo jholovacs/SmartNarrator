@@ -293,3 +293,197 @@ def test_merge_rejects_gap(tmp_path: Path) -> None:
     conn.close()
     with pytest.raises(ProofError, match="not contiguous"):
         merge_beats(job_id, first["id"], with_beat_id=gap_id, work_dir=work)
+
+
+# ---------------------------------------------------------------- work projects
+
+
+def _ingest_second(work: Path, tmp_path: Path, text: str = "Chapter 1\n\nA second book.\n") -> str:
+    cfg = load_config(Path("config.example.yaml"))
+    src = tmp_path / "second.txt"
+    src.write_text(text, encoding="utf-8")
+    return ingest_manuscript(src, config=cfg, work_dir=work, title="Second Book")["job_id"]
+
+
+def _set_activity(work: Path, job_id: str, ts: float) -> None:
+    import os
+
+    for name in ("pipeline.db", "pipeline.db-wal", "events.jsonl"):
+        path = work / job_id / name
+        if path.is_file():
+            os.utime(path, (ts, ts))
+
+
+def test_list_projects_under_work_most_recent_first(tmp_path: Path) -> None:
+    import time
+
+    from smartnarrator.proof.service import default_project_id, list_projects
+
+    first, work = _seed(tmp_path)
+    second = _ingest_second(work, tmp_path)
+    (work / "_uploads").mkdir()
+    (work / "_ui_logs").mkdir()
+    (work / "not-a-job").mkdir()
+
+    now = time.time()
+    _set_activity(work, first, now - 600)
+    _set_activity(work, second, now)
+    projects = list_projects(work_dir=work)
+    assert [p["job_id"] for p in projects] == [second, first]
+    by_id = {p["job_id"]: p for p in projects}
+    assert by_id[second]["title"] == "Second Book"
+    assert by_id[second]["beat_count"] == 0 and by_id[second]["chunk_count"] >= 1
+    assert by_id[first]["beat_count"] == 1
+    assert by_id[first]["beats_synthesized"] == 1
+    assert by_id[first]["beats_proof_ok"] == 0
+    assert by_id[first]["chapter_count"] == 1
+
+    _set_activity(work, first, now + 60)
+    assert default_project_id(work_dir=work) == first
+    assert list_projects(work_dir=tmp_path / "missing") == []
+
+
+def _start_server(job_id: str | None, work: Path):
+    import threading
+
+    from smartnarrator.proof.server import make_proof_server
+
+    server, _projects = make_proof_server(job_id, port=0, work_dir=str(work))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    return server, base
+
+
+def _call(base: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    import json
+    import urllib.error
+    import urllib.request
+
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        base + path,
+        data=data,
+        method="POST" if body is not None else "GET",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def test_server_defaults_to_latest_project_and_switches(tmp_path: Path) -> None:
+    import time
+
+    first, work = _seed(tmp_path)
+    second = _ingest_second(work, tmp_path)
+    now = time.time()
+    _set_activity(work, first, now)
+    _set_activity(work, second, now - 600)
+
+    server, base = _start_server(None, work)
+    try:
+        code, data = _call(base, "/api/projects")
+        assert code == 200 and data["active"] == first
+        assert {p["job_id"] for p in data["projects"]} == {first, second}
+
+        code, job = _call(base, "/api/job")
+        assert code == 200 and job["job_id"] == first and job["beat_count"] == 1
+
+        code, data = _call(base, "/api/projects/select", {"job_id": second})
+        assert code == 200 and data["active"] == second
+        # A freshly ingested project has no beats yet: ready is a soft "not yet".
+        code, ready = _call(base, "/api/ready", {})
+        assert code == 200 and ready["ready"] is False
+        code, job = _call(base, "/api/job")
+        assert code == 200 and job["job_id"] == second and job["beats"] == []
+        assert job["title"] == "Second Book"
+
+        code, data = _call(base, "/api/projects/select", {"job_id": "nope"})
+        assert code == 400 and "unknown project" in data["error"]
+        code, job = _call(base, "/api/job")
+        assert job["job_id"] == second  # failed switch keeps the active project
+
+        code, data = _call(base, "/api/tasks", {"action": "explode"})
+        assert code == 400 and "unknown action" in data["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_server_empty_work_dir_needs_a_project(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    server, base = _start_server(None, work)
+    try:
+        code, data = _call(base, "/api/projects")
+        assert code == 200 and data["active"] is None and data["projects"] == []
+        code, data = _call(base, "/api/job")
+        assert code == 400 and "no project selected" in data["error"]
+        code, data = _call(base, "/api/tasks/current")
+        assert code == 200 and data["running"] is False and data["current"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_task_runner_builds_existing_cli_commands(tmp_path: Path) -> None:
+    from smartnarrator.proof.tasks import CliTaskRunner, TaskError
+
+    runner = CliTaskRunner(
+        work_root=tmp_path, config_path="config.yaml", work_dir=str(tmp_path), python="py"
+    )
+    head = ["py", "-m", "smartnarrator.cli", "--config", "config.yaml"]
+    tail = ["--work-dir", str(tmp_path)]
+    assert runner.build_argv("resume", job_id="J") == [*head, "resume", "J", *tail]
+    assert runner.build_argv("cast-voices", job_id="J", options={"dry_run": True}) == [
+        *head, "cast-voices", "--job", "J", "--dry-run", *tail,
+    ]
+    assert runner.build_argv("synth", job_id="J") == [*head, "synth", "J", *tail]
+    assert runner.build_argv("master", job_id="J", options={"skip_proof": True}) == [
+        *head, "master", "J", "--skip-proof", *tail,
+    ]
+    assert runner.build_argv("ingest", source="b.epub", title="T") == [
+        *head, "ingest", "b.epub", "--title", "T", *tail,
+    ]
+    with pytest.raises(TaskError):
+        runner.build_argv("resume")
+    with pytest.raises(TaskError):
+        runner.build_argv("rm -rf", job_id="J")
+
+
+def test_ui_ingest_runs_cli_and_activates_new_project(tmp_path: Path) -> None:
+    import sys
+    import urllib.request
+
+    from smartnarrator.proof.server import ProofHandler
+
+    work = tmp_path / "work"
+    server, base = _start_server(None, work)
+    try:
+        req = urllib.request.Request(
+            base + "/api/projects/ingest",
+            data="Chapter 1\n\nFresh manuscript.\n".encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Filename": "fresh%20book.txt",
+                "X-Title": "Fresh",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            assert resp.status == 200
+        runner = ProofHandler.tasks
+        assert runner is not None and runner.python == sys.executable
+        task = runner.wait(timeout=120)
+        assert task is not None and task.status == "succeeded", "\n".join(task.lines)
+        assert task.result_job_id
+        code, data = _call(base, "/api/projects")
+        assert data["active"] == task.result_job_id
+        assert [p["title"] for p in data["projects"]] == ["Fresh"]
+        code, status = _call(base, "/api/tasks/current?tail=5")
+        assert status["current"]["status"] == "succeeded"
+        assert Path(status["current"]["log_path"]).is_file()
+    finally:
+        server.shutdown()
+        server.server_close()

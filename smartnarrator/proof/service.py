@@ -1709,6 +1709,108 @@ def merge_beats(
         conn.close()
 
 
+def work_root(
+    *, config_path: Path | str | None = None, work_dir: Path | str | None = None
+) -> Path:
+    if work_dir is not None:
+        return Path(work_dir)
+    return Path(load_config(config_path).paths.work_dir)
+
+
+def _last_activity(job_dir: Path) -> float:
+    stamps = []
+    for name in ("pipeline.db", "pipeline.db-wal", "events.jsonl"):
+        path = job_dir / name
+        if not path.is_file():
+            continue
+        st = path.stat()
+        # Merely opening a WAL database (even read-only) creates an empty -wal file.
+        if name.endswith("-wal") and st.st_size == 0:
+            continue
+        stamps.append(st.st_mtime)
+    return max(stamps, default=0.0)
+
+
+def _project_summary(job_dir: Path) -> dict[str, Any] | None:
+    """Read-only summary of one `work/<job_id>/pipeline.db` (never migrates)."""
+    db_path = job_dir / "pipeline.db"
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.Error:
+        return None
+    conn.row_factory = sqlite3.Row
+    try:
+        job = conn.execute(
+            "SELECT id, title, status, created_at, updated_at FROM pipeline_jobs "
+            "WHERE id = ?",
+            (job_dir.name,),
+        ).fetchone()
+        if job is None:
+            return None
+        chapters = conn.execute(
+            "SELECT COUNT(*) AS n FROM chapters WHERE job_id = ?", (job["id"],)
+        ).fetchone()["n"]
+        chunk_rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM chunks WHERE job_id = ? GROUP BY status",
+            (job["id"],),
+        ).fetchall()
+        beats = conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE WHEN status IN ('SYNTHESIZED', 'MASTERED') THEN 1 ELSE 0 END)
+                       AS synthesized,
+                   SUM(CASE WHEN proof_ok = 1 THEN 1 ELSE 0 END) AS proof_ok
+            FROM audio_beats WHERE job_id = ?
+            """,
+            (job["id"],),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    chunks = {r["status"]: int(r["n"]) for r in chunk_rows}
+    activity = _last_activity(job_dir)
+    return {
+        "job_id": job["id"],
+        "title": job["title"],
+        "status": job["status"],
+        "created_at": job["created_at"],
+        "updated_at": job["updated_at"],
+        "last_activity": activity,
+        "chapter_count": int(chapters or 0),
+        "chunk_count": sum(chunks.values()),
+        "chunks_analyzed": chunks.get("PASS2_DONE", 0),
+        "beat_count": int(beats["total"] or 0),
+        "beats_synthesized": int(beats["synthesized"] or 0),
+        "beats_proof_ok": int(beats["proof_ok"] or 0),
+    }
+
+
+def list_projects(
+    *, config_path: Path | str | None = None, work_dir: Path | str | None = None
+) -> list[dict[str, Any]]:
+    """All jobs under `work/<job_id>/pipeline.db`, most recently active first."""
+    root = work_root(config_path=config_path, work_dir=work_dir)
+    if not root.is_dir():
+        return []
+    projects = []
+    for job_dir in root.iterdir():
+        if not job_dir.is_dir() or not (job_dir / "pipeline.db").is_file():
+            continue
+        summary = _project_summary(job_dir)
+        if summary is not None:
+            projects.append(summary)
+    projects.sort(key=lambda p: (p["last_activity"], p["updated_at"] or ""), reverse=True)
+    return projects
+
+
+def default_project_id(
+    *, config_path: Path | str | None = None, work_dir: Path | str | None = None
+) -> str | None:
+    projects = list_projects(config_path=config_path, work_dir=work_dir)
+    return projects[0]["job_id"] if projects else None
+
+
 def update_job_title(job_id: str, title: str, **kwargs: Any) -> dict[str, Any]:
     title = (title or "").strip()
     if not title:

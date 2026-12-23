@@ -79,8 +79,11 @@ class HttpLlmClient:
                 # Ollama-native structured output (grammar-constrained decoding).
                 body["format"] = json_schema.get("schema")
 
+        headers = (
+            {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else None
+        )
         with httpx.Client(timeout=self.config.timeout_s) as client:
-            resp = client.post(self._url, json=body)
+            resp = client.post(self._url, json=body, headers=headers)
             if resp.status_code >= 400:
                 detail = resp.text.strip()
                 try:

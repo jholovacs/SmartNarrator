@@ -12,6 +12,7 @@ wheels/
 # Runtime / local config
 work/
 config.yaml
+config.yaml.bak
 *.db
 .pytest_cache/
 .coverage

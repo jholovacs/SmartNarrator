@@ -1887,19 +1887,21 @@ source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "ebooklib" },
-    { name = "en-core-web-sm" },
     { name = "httpx" },
     { name = "jsonschema" },
     { name = "lxml" },
     { name = "mcp" },
     { name = "pyyaml" },
-    { name = "spacy" },
     { name = "ulid-py" },
 ]
 
 [package.optional-dependencies]
 dev = [
     { name = "pytest" },
+]
+nlp = [
+    { name = "en-core-web-sm" },
+    { name = "spacy" },
 ]
 
 [package.dev-dependencies]
@@ -1911,17 +1913,17 @@ dev = [
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12" },
     { name = "ebooklib", specifier = ">=0.18" },
-    { name = "en-core-web-sm", url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" },
+    { name = "en-core-web-sm", marker = "extra == 'nlp'", url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "lxml", specifier = ">=5.0" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "spacy", specifier = ">=3.8,<3.9" },
+    { name = "spacy", marker = "extra == 'nlp'", specifier = ">=3.8,<3.9" },
     { name = "ulid-py", specifier = ">=1.1" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["dev", "nlp"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=9.2.0" }]

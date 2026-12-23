@@ -9,7 +9,15 @@
 <body>
   <header class="top">
     <div>
-      <p class="brand">SmartNarrator</p>
+      <div class="project-switch">
+        <p class="brand">SmartNarrator</p>
+        <label class="project-picker" title="Work projects under work/&lt;job_id&gt;/">
+          <span class="sr-only">Work project</span>
+          <select id="projectSelect" aria-label="Work project"></select>
+        </label>
+        <button type="button" id="btnProjectsRefresh" class="icon-btn" title="Refresh project list" aria-label="Refresh project list">&#x21bb;</button>
+        <button type="button" id="btnNewProject" class="icon-btn" title="New project / ingest manuscript">+ New</button>
+      </div>
       <label class="title-edit">Project
         <input id="titleInput" type="text" value="" aria-label="Project title" />
       </label>
@@ -18,6 +26,7 @@
       <button type="button" class="tab active" role="tab" id="tabProof" aria-selected="true" data-tab="proof">Proof</button>
       <button type="button" class="tab" role="tab" id="tabVoices" aria-selected="false" data-tab="voices">Voices</button>
       <button type="button" class="tab" role="tab" id="tabFinishing" aria-selected="false" data-tab="finishing">Finishing</button>
+      <button type="button" class="tab" role="tab" id="tabPipeline" aria-selected="false" data-tab="pipeline">Pipeline<span id="taskDot" class="task-dot" hidden></span></button>
     </nav>
     <div class="progress-block">
       <p id="progressLabel">0 / 0 proofed</p>
@@ -211,6 +220,56 @@
       </section>
 
       <p id="finishStatus" class="status"></p>
+    </div>
+  </section>
+
+  <section id="viewPipeline" class="view finishing-view" role="tabpanel" aria-labelledby="tabPipeline" hidden>
+    <div class="finish-panel">
+      <header class="finish-intro">
+        <h2>Pipeline</h2>
+        <p class="hint">Runs the same <code>smartnarrator</code> CLI commands in the background. One command runs at a time; the studio stays usable while it works.</p>
+      </header>
+
+      <section id="emptyState" class="finish-card empty-state" hidden>
+        <h3>No projects yet</h3>
+        <p class="hint">Nothing was found under <code id="workDirLabel">work/</code>. Ingest a manuscript below to create your first project.</p>
+      </section>
+
+      <section class="finish-card" id="ingestCard">
+        <h3>New project &middot; Ingest manuscript</h3>
+        <p class="hint">.txt, .md or .epub. Re-ingesting identical bytes reuses the existing project.</p>
+        <div class="row">
+          <input type="file" id="fileManuscript" accept=".txt,.md,.epub,text/plain,text/markdown,application/epub+zip" />
+          <input type="text" id="ingestTitle" placeholder="Title (optional)" />
+          <button type="button" id="btnIngest" class="primary">Ingest</button>
+        </div>
+      </section>
+
+      <section class="finish-card">
+        <h3>Active project</h3>
+        <p id="pipelineProjectLabel" class="finish-stat">&mdash;</p>
+        <div class="row">
+          <button type="button" id="btnTaskResume" data-action="resume" title="smartnarrator resume JOB">Resume analysis</button>
+          <button type="button" id="btnTaskCast" data-action="cast-voices" title="smartnarrator cast-voices --job JOB">Cast voices</button>
+          <label class="check"><input type="checkbox" id="castDryRun" checked /> dry run</label>
+          <button type="button" id="btnTaskSynth" data-action="synth" title="smartnarrator synth JOB">Synthesize</button>
+          <button type="button" id="btnTaskMaster" data-action="master" title="smartnarrator master JOB">Master</button>
+          <label class="check"><input type="checkbox" id="masterSkipProof" /> skip proof</label>
+        </div>
+      </section>
+
+      <section class="finish-card">
+        <h3>Activity</h3>
+        <div class="task-head">
+          <p id="taskLabel" class="finish-stat">Idle</p>
+          <button type="button" id="btnTaskCancel" disabled>Cancel</button>
+        </div>
+        <p id="taskCommand" class="hint task-command"></p>
+        <pre id="taskLog" class="script-preview task-log">No command has run in this session.</pre>
+        <h3 class="events-head">Recent events</h3>
+        <pre id="eventsLog" class="script-preview task-log events-log">&mdash;</pre>
+      </section>
+      <p id="pipelineStatus" class="status"></p>
     </div>
   </section>
 

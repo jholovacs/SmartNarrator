@@ -16,13 +16,16 @@ dependencies = [
     "httpx>=0.29.0",
     "jsonschema>=4.26.0",
     "mcp>=2.3.0",
-    "spacy>=3.8,<3.9",
-    "en-core-web-sm",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+]
+# spaCy speaker attribution (`use_spacy: true`); `make setup` installs it unless WITH_SPACY=0.
+nlp = [
+    "spacy>=3.8,<3.9",
+    "en-core-web-sm",
 ]
 
 [project.scripts]

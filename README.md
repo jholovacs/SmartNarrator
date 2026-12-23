@@ -8,11 +8,16 @@ Phases 0–6 and MCP are implemented. TTS defaults to a silent stub; set `tts.en
 
 ## Setup
 
+See [PREREQUISITES.md](PREREQUISITES.md) for required tools (Python 3.11+, uv, ffmpeg, make, an OpenAI-compatible LLM) and optional GPU TTS.
+
 ```bash
-uv sync --extra dev
-cp config.example.yaml config.yaml
-# Point llm.base_url / model_name at Ollama or another OpenAI-compatible server.
+make setup                     # uv sync + config.yaml from config.example.yaml (kept if present)
+make config FORCE_CONFIG=1 LLM_BASE_URL=http://localhost:11434/v1 LLM_MODEL=qwen3:14b
+make check                     # python / uv / ffmpeg / LLM endpoint + models
+make run                       # Proof Studio at http://127.0.0.1:8765/
 ```
+
+`make run` opens the most recently active project under `work/` (or `JOB=<job_id>`). The header's project picker switches between jobs, and the **Pipeline** tab ingests a new manuscript (`.txt`/`.md`/`.epub`) and runs `resume`, `cast-voices`, `synth` and `master` through the CLI with live logs. Run `make help` for every target and variable.
 
 ## Usage
 
@@ -81,5 +86,5 @@ uv run smartnarrator mcp
 ## Tests
 
 ```bash
-uv run pytest
+make test
 ```

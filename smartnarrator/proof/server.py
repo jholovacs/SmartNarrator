@@ -10,18 +10,30 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from smartnarrator.proof import agent as proof_agent
 from smartnarrator.proof import service as proof_service
+from smartnarrator.proof.tasks import (
+    INGEST_SUFFIXES,
+    CliTask,
+    CliTaskRunner,
+    TaskBusy,
+    TaskError,
+    tail_events,
+)
 
 APP_DIR = Path(__file__).with_name("app")
+# Endpoints that work without an active project.
+_PROJECT_FREE_PREFIXES = ("/api/projects", "/api/tasks", "/api/import/project")
+_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 
 class ProofHandler(BaseHTTPRequestHandler):
     job_id: str = ""
     config_path: str | None = None
     work_dir: str | None = None
+    tasks: CliTaskRunner | None = None
 
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
         return
@@ -68,6 +80,105 @@ class ProofHandler(BaseHTTPRequestHandler):
             kw["work_dir"] = self.work_dir
         return kw
 
+    def _work_root(self) -> Path:
+        return proof_service.work_root(config_path=self.config_path, work_dir=self.work_dir)
+
+    def _require_job(self, path: str) -> None:
+        if not path.startswith("/api/") or path.startswith(_PROJECT_FREE_PREFIXES):
+            return
+        if not ProofHandler.job_id:
+            raise proof_service.ProofError(
+                "no project selected - pick one in the project menu or ingest a manuscript"
+            )
+
+    def _task_runner(self) -> CliTaskRunner:
+        if ProofHandler.tasks is None:
+            ProofHandler.tasks = CliTaskRunner(
+                work_root=self._work_root(),
+                config_path=self.config_path,
+                work_dir=self.work_dir,
+                on_finish=_on_task_finished,
+            )
+        return ProofHandler.tasks
+
+    def _projects_payload(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "active": ProofHandler.job_id or None,
+            "work_dir": str(self._work_root()),
+            "projects": proof_service.list_projects(**self._kwargs()),
+        }
+
+    def _get_projects_or_tasks(self, path: str, qs: dict[str, list[str]]) -> bool:
+        if path == "/api/projects":
+            self._json(200, self._projects_payload())
+            return True
+        if path == "/api/tasks/current":
+            tail = int((qs.get("tail") or ["200"])[0] or 200)
+            events = []
+            if ProofHandler.job_id:
+                events = tail_events(
+                    self._work_root() / ProofHandler.job_id,
+                    int((qs.get("events") or ["30"])[0] or 30),
+                )
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    "active": ProofHandler.job_id or None,
+                    **self._task_runner().status(tail),
+                    "events": events,
+                },
+            )
+            return True
+        return False
+
+    def _post_projects_or_tasks(self, path: str) -> bool:
+        if path == "/api/projects/select":
+            body = self._read_json()
+            job_id = str(body.get("job_id") or "").strip()
+            known = {p["job_id"] for p in proof_service.list_projects(**self._kwargs())}
+            if job_id not in known:
+                raise proof_service.ProofError(f"unknown project: {job_id or '(empty)'}")
+            ProofHandler.job_id = job_id
+            self._json(200, self._projects_payload())
+            return True
+        if path == "/api/projects/ingest":
+            name = Path(unquote(self.headers.get("X-Filename") or "")).name
+            if not name.lower().endswith(INGEST_SUFFIXES):
+                raise proof_service.ProofError(
+                    "manuscript must be one of: " + ", ".join(INGEST_SUFFIXES)
+                )
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                raise proof_service.ProofError("empty upload")
+            if length > _MAX_UPLOAD_BYTES:
+                raise proof_service.ProofError("manuscript too large (200 MB max)")
+            upload_dir = self._work_root() / "_uploads"
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            dest = upload_dir / name
+            dest.write_bytes(self.rfile.read(length))
+            title = unquote(self.headers.get("X-Title") or "").strip() or None
+            task = self._task_runner().start(
+                "ingest", source=str(dest.resolve()), title=title
+            )
+            self._json(200, {"ok": True, "task": task.snapshot(50)})
+            return True
+        if path == "/api/tasks":
+            body = self._read_json()
+            action = str(body.get("action") or "")
+            task = self._task_runner().start(
+                action,
+                job_id=str(body.get("job_id") or ProofHandler.job_id or "") or None,
+                options=body.get("options") if isinstance(body.get("options"), dict) else {},
+            )
+            self._json(200, {"ok": True, "task": task.snapshot(50)})
+            return True
+        if path == "/api/tasks/cancel":
+            self._json(200, {"ok": True, "cancelled": self._task_runner().cancel()})
+            return True
+        return False
+
     def _send_file_download(self, path: Path, download_name: str, content_type: str) -> None:
         raw = path.read_bytes()
         self._send(
@@ -97,6 +208,9 @@ class ProofHandler(BaseHTTPRequestHandler):
                 ctype, _ = mimetypes.guess_type(str(fp))
                 self._send(200, fp.read_bytes(), ctype or "application/octet-stream")
                 return
+            if self._get_projects_or_tasks(path, qs):
+                return
+            self._require_job(path)
             if path == "/api/job":
                 data = proof_service.list_beats(self.job_id, **self._kwargs())
                 data["cast"] = proof_service.list_cast(self.job_id, **self._kwargs())
@@ -188,6 +302,7 @@ class ProofHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         try:
+            self._require_job(path)
             body = self._read_json()
             kw = self._kwargs()
             if path == "/api/job":
@@ -210,6 +325,9 @@ class ProofHandler(BaseHTTPRequestHandler):
         try:
             kw = self._kwargs()
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if self._post_projects_or_tasks(path):
+                return
+            self._require_job(path)
 
             if path in {"/api/import/project", "/api/import/voices"}:
                 raw = self._read_raw()
@@ -305,7 +423,13 @@ class ProofHandler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, **result})
                 return
             if path == "/api/ready":
-                result = proof_service.ensure_awaiting_proof(self.job_id, **kw)
+                try:
+                    result = proof_service.ensure_awaiting_proof(self.job_id, **kw)
+                except proof_service.ProofError as exc:
+                    if str(exc) != "no beats":
+                        raise
+                    # Freshly ingested project: analysis has not produced beats yet.
+                    result = {"job_id": self.job_id, "ready": False, "beat_count": 0}
                 self._json(200, {"ok": True, **result})
                 return
             if path.startswith("/api/cast/") and path.endswith("/voice"):
@@ -416,15 +540,51 @@ class ProofHandler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, **result})
                 return
             self._json(404, {"ok": False, "error": "not found"})
-        except proof_service.ProofError as exc:
+        except TaskBusy as exc:
+            self._json(409, {"ok": False, "error": str(exc)})
+        except (proof_service.ProofError, TaskError) as exc:
             self._json(400, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             self._json(500, {"ok": False, "error": str(exc)})
 
 
+def _on_task_finished(task: CliTask) -> None:
+    # A successful ingest from the UI becomes the active project.
+    if task.action == "ingest" and task.result_job_id:
+        ProofHandler.job_id = task.result_job_id
+
+
+def make_proof_server(
+    job_id: str | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    config_path: str | None = None,
+    work_dir: str | None = None,
+) -> tuple[ThreadingHTTPServer, list[dict[str, Any]]]:
+    """
+    Bind the studio server. Without `job_id`, the most recently active project
+    under `work/` becomes active (none when `work/` is empty).
+    """
+    kw = {"config_path": config_path, "work_dir": work_dir}
+    projects = proof_service.list_projects(**kw)
+    if not job_id and projects:
+        job_id = projects[0]["job_id"]
+    if job_id:
+        try:
+            proof_service.ensure_awaiting_proof(job_id, **kw)
+        except proof_service.ProofError:
+            pass  # no beats yet; the UI offers "Resume analysis"
+    ProofHandler.job_id = job_id or ""
+    ProofHandler.config_path = config_path
+    ProofHandler.work_dir = work_dir
+    ProofHandler.tasks = None
+    return ThreadingHTTPServer((host, port), ProofHandler), projects
+
+
 def serve_proof(
-    job_id: str,
+    job_id: str | None = None,
     *,
     host: str = "127.0.0.1",
     port: int = 8787,
@@ -432,15 +592,25 @@ def serve_proof(
     config_path: str | None = None,
     work_dir: str | None = None,
 ) -> None:
-    proof_service.ensure_awaiting_proof(
-        job_id, config_path=config_path, work_dir=work_dir
-    )
-    ProofHandler.job_id = job_id
-    ProofHandler.config_path = config_path
-    ProofHandler.work_dir = work_dir
-    server = ThreadingHTTPServer((host, port), ProofHandler)
+    kw = {"config_path": config_path, "work_dir": work_dir}
+    server, projects = make_proof_server(job_id, host=host, port=port, **kw)
+    job_id = ProofHandler.job_id
     url = f"http://{host}:{port}/"
-    print(f"[smartnarrator] proof studio for {job_id} at {url}", flush=True)
+    root = proof_service.work_root(**kw)
+    print(f"[smartnarrator] Proof Studio running at {url}", flush=True)
+    if job_id:
+        print(
+            f"[smartnarrator] active project: {job_id} "
+            f"({len(projects)} project(s) in {root}; switch in the top bar)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[smartnarrator] no projects in {root} yet - open {url} and use "
+            "Pipeline > New project to ingest a manuscript",
+            flush=True,
+        )
+    print("[smartnarrator] press Ctrl+C to stop", flush=True)
     if open_browser:
         webbrowser.open(url)
     try:

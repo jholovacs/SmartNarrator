@@ -685,7 +685,13 @@ def build_parser() -> argparse.ArgumentParser:
         "proof",
         help="Open the proof studio (listen / fix / Ask AI) before mastering",
     )
-    proof_p.add_argument("job_id", type=str)
+    proof_p.add_argument(
+        "job_id",
+        type=str,
+        nargs="?",
+        default=None,
+        help="Project to open (default: most recently active job under work/)",
+    )
     proof_p.add_argument("--work-dir", type=Path, default=None)
     proof_p.add_argument("--host", default="127.0.0.1")
     proof_p.add_argument("--port", type=int, default=8787)

@@ -1,5 +1,6 @@
 llm:
   base_url: "http://localhost:11434/v1"
+  api_key: ""                # optional Bearer token for hosted OpenAI-compatible endpoints
   # Must match a model installed on the server (ollama list / GET /v1/models).
   model_name: "writer-70b:latest"
   num_ctx: 8192
@@ -74,7 +75,7 @@ pipeline:
   # the LLM only resolves uncertain quotes and tags mood. legacy = old LLM parser.
   analysis_mode: preparse
   llm_mood_tagging: true
-  use_spacy: true            # optional: uv pip install spacy + en_core_web_sm
+  use_spacy: true            # needs the `nlp` extra (make setup installs it; WITH_SPACY=0 skips)
   director_context_before: 4
   director_context_after: 2
   director_fallback: true    # on LLM failure keep deterministic tags instead of failing the chunk
