@@ -77,8 +77,52 @@
     if (el) el.textContent = msg || "";
   }
 
+  // Line icons (24x24, stroke = currentColor) for [data-icon] buttons; the title is the label.
+  const ICONS = {
+    scissors: '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/>',
+    merge: '<path d="m7 4 5 5 5-5M7 20l5-5 5 5M4 12h16"/>',
+    braces: '<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5a2 2 0 0 0 2 2h1M16 21h1a2 2 0 0 0 2-2v-5a2 2 0 0 1 2-2 2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/>',
+    sparkles: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.7 2.3L22 18l-2.3.7L19 21l-.7-2.3L16 18l2.3-.7z"/>',
+    message: '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/><path d="M8.5 12h.01M12 12h.01M15.5 12h.01"/>',
+    mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4M8 22h8"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    eraser: '<path d="m7 21-4.3-4.3a2.4 2.4 0 0 1 0-3.4l9.6-9.6a2.4 2.4 0 0 1 3.4 0l5.6 5.6a2.4 2.4 0 0 1 0 3.4L13 21M22 21H7M5 11l9 9"/>',
+    "chevron-left": '<path d="m15 18-6-6 6-6"/>',
+    "chevron-right": '<path d="m9 18 6-6-6-6"/>',
+    clapper: '<path d="M4 11v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8z"/><path d="m4 11-.9-2.7a2 2 0 0 1 1.3-2.5L17 2.1a2 2 0 0 1 2.5 1.3L20.3 6 4 11zM8.3 4.7l3 3.6M14 3l3 3.6"/>',
+    "list-checks": '<path d="m3 7 2 2 4-4M3 17l2 2 4-4M13 6h8M13 12h8M13 18h8"/>',
+    eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    wand: '<path d="m3 21 12-12M14 4l1-2 1 2 2 1-2 1-1 2-1-2-2-1zM19 11l.6-1.4L21 9l-1.4-.6L19 7l-.6 1.4L17 9l1.4.6z"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/>',
+    refresh: '<path d="M21 12a9 9 0 0 0-15.5-6.2L3 8M3 3v5h5M3 12a9 9 0 0 0 15.5 6.2L21 16M21 21v-5h-5"/>',
+    rotate: '<path d="M3 12a9 9 0 1 0 2.6-6.4L3 8M3 3v5h5"/>',
+    play: '<path d="M7 4v16l13-8z" fill="currentColor"/>',
+    pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+    wind: '<path d="M12.8 19.6A2 2 0 1 0 14 16H2M17.5 8a2.5 2.5 0 1 1 2 4H2M9.8 4.4A2 2 0 1 1 11 8H2"/>',
+  };
+
+  function setIcon(el, name) {
+    el.dataset.icon = name;
+    const svg = `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
+    const old = el.querySelector(":scope > svg.icon");
+    if (old) old.outerHTML = svg;
+    else el.insertAdjacentHTML("afterbegin", svg);
+    if (!el.textContent.trim() && el.title) el.setAttribute("aria-label", el.title);
+  }
+
+  for (const el of document.querySelectorAll("[data-icon]")) setIcon(el, el.dataset.icon);
+
+  for (const fold of document.querySelectorAll("details.fold")) {
+    const key = `sn.fold.${fold.id}`;
+    fold.open = localStorage.getItem(key) === "1";
+    fold.addEventListener("toggle", () => localStorage.setItem(key, fold.open ? "1" : "0"));
+  }
+
   function setStatus(msg) {
     $("statusMsg").textContent = msg || "";
+    $("statusMsg").title = msg || "";
     if (state.tab === "finishing") setFinishStatus(msg);
     if (state.tab === "voices") $("voicesStatus").textContent = msg || "";
   }
@@ -780,12 +824,12 @@
     if (!el) return;
     const a = state.dirAudit;
     if (!a || !a.has_audit) {
-      el.textContent = "No story-wide audit yet — click Audit story to check every dialogue beat in the background.";
-      if (btn) btn.textContent = "Audit story";
+      el.textContent = "No story-wide audit yet — use the audit button to check every dialogue beat in the background.";
+      if (btn) btn.title = btn.ariaLabel = "Audit the whole story (background)";
       return;
     }
     const incomplete = a.audited + (a.skipped_no_quotes || 0) < a.total_dialogue;
-    if (btn) btn.textContent = incomplete ? "Resume audit" : "Re-audit errors";
+    if (btn) btn.title = btn.ariaLabel = incomplete ? "Resume the story audit" : "Re-audit beats that errored";
     const parts = [`Audit: ${a.audited}/${a.total_dialogue} dialogue beats`];
     if (a.speaker_diffs) parts.push(`${a.speaker_diffs} speaker diff${a.speaker_diffs === 1 ? "" : "s"}`);
     if (a.any_diffs) parts.push(`${a.any_diffs} total diff${a.any_diffs === 1 ? "" : "s"}`);
@@ -986,20 +1030,20 @@
     const chunks = [];
     recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
     recorder.start();
-    state.rec = { mode, stream, recorder, chunks };
     const btn = $(mode === "talk" ? "btnActTalk" : "btnActSimulate");
+    state.rec = { mode, stream, recorder, chunks, btn, title: btn.title };
     btn.classList.add("recording");
-    btn.textContent = "Stop and send";
-    $("actRecState").textContent = mode === "talk" ? "Listening: say what to change…" : "Recording: read the line…";
+    btn.title = "Stop and send";
+    setIcon(btn, "stop");
+    $("actRecState").textContent = mode === "talk" ? "Listening: say what to change, then click stop…" : "Recording: read the line, then click stop…";
   }
 
   async function stopRecording() {
     const rec = state.rec;
     state.rec = null;
-    $("btnActTalk").textContent = "Talk to director";
-    $("btnActSimulate").textContent = "Read it yourself";
-    $("btnActTalk").classList.remove("recording");
-    $("btnActSimulate").classList.remove("recording");
+    rec.btn.classList.remove("recording");
+    rec.btn.title = rec.title;
+    setIcon(rec.btn, rec.mode === "talk" ? "message" : "mic");
     $("actRecState").textContent = "";
     const done = new Promise((resolve) => (rec.recorder.onstop = resolve));
     rec.recorder.stop();
@@ -3273,6 +3317,15 @@
 
   $("btnPrev").onclick = () => goVis(-1);
   $("btnNext").onclick = () => goVis(1);
+  player.addEventListener("play", () => setIcon($("btnPlay"), "pause"));
+  player.addEventListener("pause", () => setIcon($("btnPlay"), "play"));
+  player.addEventListener("emptied", () => setIcon($("btnPlay"), "play"));
+  $("btnDeliveryJson").onclick = () => {
+    const row = $("deliveryJsonRow");
+    row.hidden = !row.hidden;
+    $("btnDeliveryJson").setAttribute("aria-expanded", String(!row.hidden));
+    $("btnDeliveryJson").classList.toggle("on", !row.hidden);
+  };
   $("btnPlay").onclick = () => {
     if (player.paused) player.play();
     else player.pause();
@@ -3289,6 +3342,20 @@
       title: "Re-synthesizing beat…",
       detail: "Saving delivery params, then calling IndexTTS for this line.",
     });
+  $("btnPauseMark").onclick = () => {
+    const ta = $("ttsText");
+    const at = ta.selectionStart ?? ta.value.length;
+    const before = ta.value.slice(0, at);
+    const after = ta.value.slice(ta.selectionEnd ?? at);
+    const joined = /‖\s*$/.test(before);
+    const head = joined ? before.replace(/\s*$/, "") : before.replace(/\s*$/, " ");
+    const tail = after.replace(/^\s*/, " ");
+    ta.value = `${head}‖${tail}`.replace(/^ /, "");
+    const caret = ta.value.length - tail.length;
+    ta.focus();
+    ta.setSelectionRange(caret, caret);
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+  };
   $("btnSplit").onclick = () => withBusy(doSplit, { title: "Splitting beat…" });
   $("btnMerge").onclick = async () => {
     if (await confirmMerge()) withBusy(doMerge, { title: "Merging beats…" });

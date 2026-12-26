@@ -34,6 +34,7 @@ from smartnarrator.ids import new_id
 from smartnarrator.log import EventLogger, utc_now
 from smartnarrator.pipeline.machine import BeatStatus, ChunkStatus, transition
 from smartnarrator.textutil import is_speakable_text
+from smartnarrator.tts.pauses import split_pause_marks
 from smartnarrator.tts.base import SynthRequest, Synthesizer, VoiceParams
 from smartnarrator.tts.acting_client import slot_voice_prompt
 from smartnarrator.tts.emotion import build_emotion_controls, resolve_reference_clip
@@ -224,8 +225,10 @@ def _compute_beat_synth_plan(
 
 def _synth_request(plan: dict[str, Any], text: str, sample_rate: int, job_dir: Path) -> SynthRequest:
     voice = plan["voice"]
+    text, pauses = split_pause_marks(text)
     return SynthRequest(
         text=text,
+        pauses=tuple(pauses),
         voice=VoiceParams(
             profile_id=voice["voice_profile_id"],
             name=voice["profile_name"],

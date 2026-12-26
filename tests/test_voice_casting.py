@@ -740,6 +740,7 @@ def test_http_client_binds_schema_temperature_and_disables_thinking(
     assert body["temperature"] == 0.2
     assert body["options"]["temperature"] == 0.2
     assert body["think"] is False
+    assert "reasoning_effort" not in body  # ollama.test is not Ollama
     assert body["response_format"]["type"] == "json_schema"
     assert body["response_format"]["json_schema"]["schema"] == casting_schema()
     assert body["format"] == casting_schema()

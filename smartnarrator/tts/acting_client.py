@@ -64,12 +64,13 @@ class ActingPerformer:
         voice_design_prompt: str,
         voice_reference: Path,
         dest: Path,
+        pauses: list[dict[str, int]] | None = None,
     ) -> list[str]:
         """Write the finished line to `dest`; returns warnings (for example a mark not found)."""
         source_path = acting.get("source_path")
         if source_path:
             # The operator's own reading is the performance: convert it, no Qwen, no stress edits.
-            return self._convert(Path(source_path).read_bytes(), text, [], voice_reference, dest)
+            return self._convert(Path(source_path).read_bytes(), text, [], voice_reference, dest, pauses)
         if not voice_design_prompt:
             raise ActingError(
                 "no voice description for this character: cast the voice (a casting.json with a "
@@ -97,7 +98,12 @@ class ActingPerformer:
             raise ActingError(f"Qwen3-TTS produced no audio: {first.get('error') if isinstance(first, dict) else first}")
 
         return self._convert(
-            base64.b64decode(first["audio_b64"]), text, acting_mod.server_edits(text, acting), voice_reference, dest
+            base64.b64decode(first["audio_b64"]),
+            text,
+            acting_mod.server_edits(text, acting),
+            voice_reference,
+            dest,
+            pauses,
         )
 
     def transcribe(self, audio: bytes) -> str:
@@ -119,7 +125,13 @@ class ActingPerformer:
         return dict(data.get("analysis") or {})
 
     def _convert(
-        self, source: bytes, text: str, edits: list[dict[str, Any]], voice_reference: Path, dest: Path
+        self,
+        source: bytes,
+        text: str,
+        edits: list[dict[str, Any]],
+        voice_reference: Path,
+        dest: Path,
+        pauses: list[dict[str, int]] | None = None,
     ) -> list[str]:
         data = self._post(
             f"{self.tts_endpoint}/perform",
@@ -128,6 +140,7 @@ class ActingPerformer:
                 "spk_audio_b64": base64.b64encode(Path(voice_reference).read_bytes()).decode("ascii"),
                 "text": text,
                 "edits": edits,
+                **({"pauses": pauses} if pauses else {}),
             },
             what="IndexTTS /perform",
         )

@@ -15,6 +15,7 @@ import httpx
 
 from smartnarrator.tts.base import SynthRequest, SynthResult
 from smartnarrator.tts.emotion import build_emotion_controls, resolve_reference_clip
+from smartnarrator.tts.pauses import rebase_pauses
 from smartnarrator.tts.stub import read_wav_duration_ms
 from smartnarrator.tts.transfer import decode_to_file, encode_file, use_upload
 
@@ -127,6 +128,20 @@ def join_wavs(parts: list[Path], dest: Path, *, gap_ms: int = 140) -> None:
             out.writeframes(chunk)
 
 
+def _warn_pauses(payload: dict[str, Any], data: dict[str, Any]) -> None:
+    if not payload.get("pauses"):
+        return
+    if "pauses_applied" not in data:
+        print(
+            "[smartnarrator] the IndexTTS server ignored the pause marks; it runs an older "
+            "tools/indextts2_server.py. Update it and restart (make serve-engines)",
+            file=sys.stderr,
+            flush=True,
+        )
+    for w in data.get("warnings") or []:
+        print(f"[smartnarrator] pauses: {w}", file=sys.stderr, flush=True)
+
+
 class IndexTTS2Synthesizer:
     """
     Real-voice synthesizer via IndexTTS-2 or IndexTTS-2.5.
@@ -236,14 +251,18 @@ class IndexTTS2Synthesizer:
         run = self._synthesize_http if self.endpoint else self._synthesize_local
         pieces = split_for_tts(request.text, self.max_chunk_chars)
         if len(pieces) <= 1:
-            run(payload)
+            run({**payload, "pauses": list(request.pauses)} if request.pauses else payload)
         else:
             parts: list[Path] = []
+            piece_pauses = rebase_pauses(list(request.pauses), pieces)
             try:
                 for i, piece in enumerate(pieces):
                     part = tmp.with_name(f"{tmp.stem}.part{i}.wav")
                     parts.append(part)
-                    run({**payload, "text": piece, "output_path": str(part.resolve())})
+                    body = {**payload, "text": piece, "output_path": str(part.resolve())}
+                    if piece_pauses[i]:
+                        body["pauses"] = piece_pauses[i]
+                    run(body)
                 join_wavs(parts, tmp, gap_ms=self.chunk_gap_ms)
             finally:
                 for part in parts:
@@ -268,6 +287,7 @@ class IndexTTS2Synthesizer:
             voice_design_prompt=request.voice.voice_design_prompt or "",
             voice_reference=Path(ref),
             dest=tmp,
+            pauses=list(request.pauses),
         )
         for w in warnings:
             print(f"[smartnarrator] acting: {w}", file=sys.stderr, flush=True)
@@ -360,6 +380,7 @@ class IndexTTS2Synthesizer:
             raise IndexTTS2Error(f"IndexTTS bad JSON: {resp.text[:400]}") from exc
         if not data.get("ok", True):
             raise IndexTTS2Error(data.get("error") or "IndexTTS returned ok=false")
+        _warn_pauses(payload, data)
         if upload:
             audio = data.get("audio_b64")
             if not audio:
@@ -396,6 +417,13 @@ class IndexTTS2Synthesizer:
             if key in payload:
                 kwargs[key] = payload[key]
         tts.infer(**kwargs)
+        if payload.get("pauses"):
+            print(
+                "[smartnarrator] pause marks need the IndexTTS HTTP server (tts.endpoint); "
+                "in-process synthesis ignores them",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _ensure_local(self) -> Any:
         if self._infer_fn is not None:

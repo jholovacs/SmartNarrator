@@ -8,7 +8,7 @@
 </head>
 <body>
   <header class="top">
-    <div>
+    <div class="top-left">
       <div class="project-switch">
         <p class="brand">SmartNarrator</p>
         <label class="project-picker" title="Work projects under work/&lt;job_id&gt;/">
@@ -17,10 +17,8 @@
         </label>
         <button type="button" id="btnProjectsRefresh" class="icon-btn" title="Refresh project list" aria-label="Refresh project list">&#x21bb;</button>
         <button type="button" id="btnNewProject" class="icon-btn" title="New project / ingest manuscript">+ New</button>
+        <input id="titleInput" type="text" value="" aria-label="Project title" title="Project title (click to rename)" />
       </div>
-      <label class="title-edit">Project
-        <input id="titleInput" type="text" value="" aria-label="Project title" />
-      </label>
     </div>
     <nav class="tabs" role="tablist" aria-label="Studio views">
       <button type="button" class="tab active" role="tab" id="tabProjects" aria-selected="true" data-tab="projects">Projects<span id="projectsDot" class="task-dot attention-dot" hidden></span></button>
@@ -31,7 +29,7 @@
       <button type="button" class="tab" role="tab" id="tabPipeline" aria-selected="false" data-tab="pipeline">Pipeline<span id="taskDot" class="task-dot" hidden></span></button>
     </nav>
     <div class="progress-block">
-      <p id="progressLabel">0 / 0 proofed</p>
+      <span id="progressLabel">0 / 0 proofed</span>
       <div class="bar"><span id="progressBar"></span></div>
       <button type="button" id="btnFinish" disabled>Finish proofing</button>
     </div>
@@ -124,116 +122,122 @@
       <p id="lineText" class="line"></p>
       <audio id="player" controls></audio>
       <div class="transport">
-        <button type="button" id="btnPrev">Prev</button>
-        <button type="button" id="btnPlay">Play</button>
-        <button type="button" id="btnReplay">Replay</button>
-        <button type="button" id="btnNext">Next</button>
-        <button type="button" id="btnOk" class="primary">Mark OK</button>
+        <button type="button" id="btnPrev" class="ib" data-icon="chevron-left" title="Previous beat (←)"></button>
+        <button type="button" id="btnPlay" class="ib" data-icon="play" title="Play / pause (Space)"></button>
+        <button type="button" id="btnReplay" class="ib" data-icon="rotate" title="Replay from the start"></button>
+        <button type="button" id="btnNext" class="ib" data-icon="chevron-right" title="Next beat (→)"></button>
+        <button type="button" id="btnOk" class="primary with-icon" data-icon="check" title="Mark this beat OK (O)">Mark OK</button>
       </div>
       <p class="hint">Space play/pause · ← → prev/next · O mark OK</p>
     </section>
 
     <aside class="inspector">
-      <h2>Beat</h2>
-      <label>Speaker
-        <select id="speakerSelect"></select>
-      </label>
-      <label>TTS text
-        <textarea id="ttsText" rows="10"></textarea>
-      </label>
-      <div class="row structure-row">
-        <button type="button" id="btnSplit" title="Split at cursor in TTS text">Split at cursor</button>
-        <button type="button" id="btnMerge" title="Merge with the next beat">Merge with next</button>
-      </div>
-      <p class="hint structure-hint">Split at the caret in TTS text. After split/merge, set speakers if needed, then Re-synth.</p>
-      <label>Mood / tone
-        <input id="moodInput" type="text" placeholder="calm, tense, warm…" />
-      </label>
-
-      <h2>Delivery</h2>
-      <div class="param-grid">
-        <label>Pace
-          <select id="delPace">
-            <option value="slow">slow</option>
-            <option value="moderate" selected>moderate</option>
-            <option value="fast">fast</option>
-          </select>
+      <div class="insp-body">
+        <div class="sec-head">
+          <h2 title="Speaker, mood, delivery, acting and TTS text auto-save. Re-synth to hear audio changes.">Beat</h2>
+        </div>
+        <div class="pair">
+          <label>Speaker
+            <select id="speakerSelect"></select>
+          </label>
+          <label>Mood / tone
+            <input id="moodInput" type="text" placeholder="calm, tense, warm…" />
+          </label>
+        </div>
+        <label>
+          <span class="label-row">TTS text
+            <span class="tools">
+              <button type="button" id="btnPauseMark" class="ib" data-icon="wind" title="Insert a breath pause (‖) at the cursor, about 350 ms; add more ‖ for a longer pause. Re-synth to hear it."></button>
+              <button type="button" id="btnSplit" class="ib" data-icon="scissors" title="Split this beat at the cursor in the TTS text. Afterwards set speakers if needed, then Re-synth."></button>
+              <button type="button" id="btnMerge" class="ib" data-icon="merge" title="Merge with the next beat"></button>
+            </span>
+          </span>
+          <textarea id="ttsText" rows="3"></textarea>
         </label>
-        <label>Intensity
-          <select id="delIntensity">
-            <option value="low">low</option>
-            <option value="medium" selected>medium</option>
-            <option value="high">high</option>
-          </select>
+
+        <div class="sec-head">
+          <h2>Delivery</h2>
+          <span class="tools">
+            <label class="toggle" title="Whisper"><input type="checkbox" id="delWhisper" /><span>Whisper</span></label>
+            <label class="toggle" title="Shout"><input type="checkbox" id="delShout" /><span>Shout</span></label>
+            <label class="toggle" title="Hesitation"><input type="checkbox" id="delHesitation" /><span>Hesitate</span></label>
+            <button type="button" id="btnDeliveryJson" class="ib" data-icon="braces" title="Show the delivery JSON" aria-expanded="false"></button>
+          </span>
+        </div>
+        <div class="trio">
+          <label>Pace
+            <select id="delPace">
+              <option value="slow">slow</option>
+              <option value="moderate" selected>moderate</option>
+              <option value="fast">fast</option>
+            </select>
+          </label>
+          <label>Intensity
+            <select id="delIntensity">
+              <option value="low">low</option>
+              <option value="medium" selected>medium</option>
+              <option value="high">high</option>
+            </select>
+          </label>
+          <label title="Silence after this beat, in milliseconds">Pause after (ms)
+            <input id="pauseAfter" type="number" min="0" step="10" value="0" />
+          </label>
+        </div>
+        <label class="advanced" id="deliveryJsonRow" hidden>Delivery JSON
+          <textarea id="deliveryText" rows="3"></textarea>
         </label>
-      </div>
-      <div class="check-row">
-        <label class="check"><input type="checkbox" id="delWhisper" /> Whisper</label>
-        <label class="check"><input type="checkbox" id="delShout" /> Shout</label>
-        <label class="check"><input type="checkbox" id="delHesitation" /> Hesitation</label>
-      </div>
-      <label class="advanced">Delivery JSON
-        <textarea id="deliveryText" rows="3"></textarea>
-      </label>
-      <label>Pause after (ms)
-        <input id="pauseAfter" type="number" min="0" step="10" value="0" />
-      </label>
 
-      <h2>Acting</h2>
-      <p class="hint">How a human actor would play this line: subtext and pitch shape in the note, and the exact words that carry the stress. Used when <code>tts.acting</code> is on; the line is acted by Qwen3-TTS, then converted into the character's voice. Re-synth to hear changes.</p>
-      <label>Performance note
-        <textarea id="actNote" rows="3" maxlength="600" placeholder="e.g. Bitter, tired resignation. Low, flat pitch; the ending falls like a sigh, not a rising question."></textarea>
-      </label>
-      <div id="actMarks" class="act-marks"></div>
-      <div class="row">
-        <button type="button" id="btnActAddMark" title="Mark a word or syllable that carries stress">+ Stress mark</button>
-        <button type="button" id="btnActAsk" title="Ask the acting coach (LLM) to write the note and marks for this line">Ask coach</button>
-        <button type="button" id="btnActClear">Clear</button>
-      </div>
-      <div class="row act-take">
-        <span class="hint">Take <strong id="actTakeNum">1</strong></span>
-        <button type="button" id="btnActPrevTake" title="Previous read of the same direction">&larr;</button>
-        <button type="button" id="btnActNextTake" title="Another read of the same direction (the acting model's random seed changes)">New take &rarr;</button>
-      </div>
-      <p id="actSourceRow" class="hint" hidden>Performed from your recording.
-        <button type="button" id="btnActDropSource" title="Stop using your recording; the acting model performs the note again">Use the acted read instead</button>
-      </p>
-      <div class="row act-voice">
-        <button type="button" id="btnActTalk" title="Record yourself telling the director what to change (e.g. &quot;angrier, and hit 'me' harder&quot;); the direction is revised and the line re-synthesized. Click again to stop.">Talk to director</button>
-        <button type="button" id="btnActSimulate" title="Record yourself reading the line the way it should sound; you get the acting model's imitation and your read in the character's voice to pick from. Click again to stop.">Read it yourself</button>
-        <span id="actRecState" class="hint"></span>
-      </div>
-      <div id="actTakes" class="act-takes" hidden></div>
-      <p id="actStatus" class="hint"></p>
+        <div class="sec-head">
+          <h2 title="How a human actor would play this line: subtext and pitch shape in the note, and the exact words that carry the stress. Used when tts.acting is on: the line is acted by Qwen3-TTS, then converted into the character's voice. Re-synth to hear changes.">Acting</h2>
+          <span class="tools">
+            <button type="button" id="btnActAsk" class="ib" data-icon="sparkles" title="Ask the acting coach (LLM) to write the note and marks for this line. The Director hint below is passed along."></button>
+            <button type="button" id="btnActTalk" class="ib rec" data-icon="message" title="Talk to director: record yourself saying what to change (e.g. &quot;angrier, and hit 'me' harder&quot;); the direction is revised and the line re-synthesized. Click again to stop."></button>
+            <button type="button" id="btnActSimulate" class="ib rec" data-icon="mic" title="Read it yourself: record the line the way it should sound; you get the acting model's imitation and your read in the character's voice to pick from. Click again to stop."></button>
+            <button type="button" id="btnActAddMark" class="ib" data-icon="plus" title="Add a stress mark: a word or syllable that carries the weight"></button>
+            <button type="button" id="btnActClear" class="ib" data-icon="eraser" title="Clear the acting direction"></button>
+            <span class="take-step" title="Take: another random read of the same direction">
+              <button type="button" id="btnActPrevTake" class="ib" data-icon="chevron-left" title="Previous take"></button>
+              <span class="take-num">Take <strong id="actTakeNum">1</strong></span>
+              <button type="button" id="btnActNextTake" class="ib" data-icon="chevron-right" title="New take: another read of the same direction (the acting model's random seed changes)"></button>
+            </span>
+          </span>
+        </div>
+        <span id="actRecState" class="hint rec-state"></span>
+        <textarea id="actNote" rows="2" maxlength="600" aria-label="Performance note" placeholder="Performance note, e.g. Bitter, tired resignation. Low, flat pitch; the ending falls like a sigh."></textarea>
+        <div id="actMarks" class="act-marks"></div>
+        <p id="actSourceRow" class="hint" hidden>Performed from your recording.
+          <button type="button" id="btnActDropSource" class="link-btn" title="Stop using your recording; the acting model performs the note again">Use the acted read instead</button>
+        </p>
+        <div id="actTakes" class="act-takes" hidden></div>
+        <p id="actStatus" class="hint act-status"></p>
 
-      <p class="hint">Speaker, mood, delivery, and TTS text auto-save. Re-synth still needed to hear audio changes.</p>
-      <div class="row">
-        <button type="button" id="btnSave">Save now</button>
-        <button type="button" id="btnResynth" class="primary">Re-synth</button>
+        <details class="fold" id="foldDirector">
+          <summary><h2 title="Ask the AI director to look at this line again (speaker, mood, delivery), or audit every dialogue beat in the background. Nothing changes until you apply it.">Director</h2></summary>
+          <p id="dirAuditSummary" class="hint dir-audit-summary"></p>
+          <div class="input-row">
+            <input id="dirNote" type="text" maxlength="400" aria-label="Director hint" title="Optional hint for this beat (also passed to the acting coach)" placeholder="Hint, e.g. Sylvester is answering Jenny here" />
+            <button type="button" id="btnDirRun" class="ib" data-icon="clapper" title="Re-run the director on this beat"></button>
+            <button type="button" id="btnDirAuditStory" class="ib" data-icon="list-checks" title="Audit story: re-run the director over every dialogue beat in the background (smartnarrator director-audit)"></button>
+          </div>
+          <div id="dirResult" class="dir-result" hidden></div>
+        </details>
+
+        <details class="fold" id="foldAskAi">
+          <summary><h2 title="Describe a change in plain words; the AI turns it into edits for this beat.">Ask AI</h2></summary>
+          <div class="input-row">
+            <textarea id="aiInstruction" rows="2" aria-label="Instruction for the AI" placeholder="Make this Jenny, quieter and more resigned"></textarea>
+            <button type="button" id="btnAiPreview" class="ib" data-icon="eye" title="Preview the AI's edits"></button>
+            <button type="button" id="btnAiApply" class="ib primary" data-icon="wand" title="Apply the AI's edits and re-synth"></button>
+          </div>
+          <pre id="aiPreview" class="preview"></pre>
+        </details>
       </div>
 
-      <h2>Director</h2>
-      <p class="hint">Ask the AI director to look at this line again (speaker, mood, delivery), or audit every dialogue beat in the background. Nothing changes until you apply it.</p>
-      <p id="dirAuditSummary" class="hint dir-audit-summary"></p>
-      <label>Hint (optional, single beat)
-        <input id="dirNote" type="text" maxlength="400" placeholder="e.g. Sylvester is answering Jenny here" />
-      </label>
-      <div class="row">
-        <button type="button" id="btnDirRun">Re-run director</button>
-        <button type="button" id="btnDirAuditStory" title="Background CLI task: smartnarrator director-audit">Audit story</button>
+      <div class="insp-actions">
+        <p id="statusMsg" class="status"></p>
+        <button type="button" id="btnSave" class="ib" data-icon="save" title="Save now (edits also auto-save)"></button>
+        <button type="button" id="btnResynth" class="primary with-icon" data-icon="refresh" title="Re-synthesize this beat with the current settings">Re-synth</button>
       </div>
-      <div id="dirResult" class="dir-result" hidden></div>
-
-      <h2>Ask AI</h2>
-      <label>Instruction
-        <textarea id="aiInstruction" rows="3" placeholder="Make this Jenny, quieter and more resigned"></textarea>
-      </label>
-      <div class="row">
-        <button type="button" id="btnAiPreview">Preview</button>
-        <button type="button" id="btnAiApply" class="primary">Apply &amp; re-synth</button>
-      </div>
-      <pre id="aiPreview" class="preview"></pre>
-      <p id="statusMsg" class="status"></p>
     </aside>
   </section>
 

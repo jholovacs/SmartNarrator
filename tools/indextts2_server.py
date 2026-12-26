@@ -23,6 +23,8 @@ Endpoints:
              - spk_audio_b64 [+ emo_audio_b64] and return_audio=true (WAV bytes;
                the result comes back as audio_b64). Use this when SmartNarrator
                runs on another machine (e.g. this server on a Mac Studio).
+             Optional pauses [{after_word, ms}] widen the silence after those words
+             (forced-aligned, tools/performance.py); the reply reports pauses_applied.
   POST /perform  An acted line (source_audio_b64, e.g. from Qwen3-TTS) converted into
              the character's voice (spk_audio_b64), with word/syllable stress edits;
              see tools/performance.py. Needs praat-parselmouth in this venv.
@@ -234,11 +236,29 @@ def synthesize(payload: dict[str, Any]) -> dict[str, Any]:
                 )
             payload.pop("emo_audio_b64", None)
         out = _synthesize_paths(payload)
+        extra = _apply_pauses(out, text, payload.get("pauses"))
         if upload or payload.get("return_audio"):
             with open(out, "rb") as fh:
                 audio = base64.b64encode(fh.read()).decode("ascii")
-            return {"audio_b64": audio}
-        return {"output_path": out}
+            return {"audio_b64": audio, **extra}
+        return {"output_path": out, **extra}
+
+
+def _apply_pauses(path: str, text: str, pauses: Any) -> dict[str, Any]:
+    """Widen the gaps after ‖-marked words in the rendered file (see performance.insert_pauses)."""
+    if not pauses:
+        return {}
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import performance  # noqa: PLC0415
+
+    with open(path, "rb") as fh:
+        audio = fh.read()
+    with LOCK:
+        audio, applied, warnings = performance.insert_pauses_wav(audio, text, list(pauses))
+    if applied:
+        with open(path, "wb") as fh:
+            fh.write(audio)
+    return {"pauses_applied": applied, "warnings": warnings}
 
 
 def _emo_vector_from_free_text(text: str) -> tuple[list[float], float]:
@@ -333,7 +353,7 @@ def perform_line(payload: dict[str, Any]) -> dict[str, Any]:
 
     Body: source_audio_b64 (acted WAV), spk_audio_b64 (character reference WAV), text (what is
     spoken, for the forced aligner), edits [{span, occurrence, part, gain_db, semitones,
-    stretch, hold}]. Returns {"audio_b64", "warnings"}.
+    stretch, hold}], optional pauses [{after_word, ms}]. Returns {"audio_b64", "warnings"}.
     """
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import performance  # noqa: PLC0415 - heavy deps; only needed for this endpoint
@@ -348,6 +368,7 @@ def perform_line(payload: dict[str, Any]) -> dict[str, Any]:
             base64.b64decode(payload["spk_audio_b64"]),
             str(payload.get("text") or ""),
             list(payload.get("edits") or []),
+            list(payload.get("pauses") or []),
         )
         _release_memory()
     return {"audio_b64": base64.b64encode(wav).decode("ascii"), "warnings": warnings}

@@ -259,6 +259,58 @@ def locate_span(
     return times[a][0], times[b - 1][1]
 
 
+def insert_pauses(
+    wav: np.ndarray, sr: int, text: str, pauses: list[dict[str, Any]]
+) -> tuple[np.ndarray, int, list[str]]:
+    """
+    Widen the silence after given words to at least `ms` (pauses [{after_word, ms}], word index
+    into norm_words(text)). Silence goes in at the quietest 10 ms of the existing gap, with short
+    fades so the cut cannot click. Returns (audio, pauses applied, warnings).
+    """
+    if not pauses:
+        return wav, 0, []
+    try:
+        times, bounds = align_chars(wav, sr, text)
+    except Exception as exc:  # noqa: BLE001 - keep the take, just without the pauses
+        return wav, 0, [f"pauses skipped, could not align the line: {exc}"]
+    hop = max(1, int(sr * 0.01))
+    fade = max(1, int(sr * 0.008))
+    cuts: list[tuple[int, int]] = []
+    warnings: list[str] = []
+    for p in pauses:
+        k = int(p.get("after_word", -1))
+        if not 0 <= k < len(bounds) - 1:
+            warnings.append(f"pause after word {k} is outside the line")
+            continue
+        end = times[bounds[k][2] - 1][1]
+        nxt = times[bounds[k + 1][1]][0]
+        need = int(p.get("ms", 0)) / 1000 - max(0.0, nxt - end)
+        if need <= 0:
+            continue
+        a, b = int(end * sr), max(int(end * sr) + 1, int(nxt * sr))
+        if b - a > hop:
+            frames = [(i, float(np.mean(wav[i : i + hop] ** 2))) for i in range(a, b - hop + 1, max(1, hop // 2))]
+            at = min(frames, key=lambda f: f[1])[0] + hop // 2
+        else:
+            at = (a + b) // 2
+        cuts.append((min(max(at, fade), len(wav) - fade), round(need * sr)))
+    if not cuts:
+        return wav, 0, warnings
+    out = wav.copy()
+    for at, n in sorted(cuts, reverse=True):
+        out[at - fade : at] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        out[at : at + fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        out = np.concatenate([out[:at], np.zeros(n, dtype=np.float32), out[at:]])
+    return out, len(cuts), warnings
+
+
+def insert_pauses_wav(audio: bytes, text: str, pauses: list[dict[str, Any]]) -> tuple[bytes, int, list[str]]:
+    """`insert_pauses` on WAV bytes (the /tts route); returns the input untouched when none apply."""
+    wav, sr = _read_mono(audio)
+    out, applied, warnings = insert_pauses(wav, sr, text, pauses)
+    return (_write_wav(out, sr) if applied else audio), applied, warnings
+
+
 def _envelope(t: np.ndarray, t0: float, t1: float, v0: float, v1: float, hold: bool) -> np.ndarray:
     """0 outside, ramps in over EDGE_PAD_S, v0->v1 across the span, then holds (drain) or fades out."""
     pad = EDGE_PAD_S
@@ -462,7 +514,12 @@ def _trim(wav: np.ndarray, sr: int, floor_db: float = -40.0, pad_s: float = 0.08
 
 
 def perform(
-    tts: Any, source_wav: bytes, voice_wav: bytes, text: str, edits: list[dict[str, Any]] | None = None
+    tts: Any,
+    source_wav: bytes,
+    voice_wav: bytes,
+    text: str,
+    edits: list[dict[str, Any]] | None = None,
+    pauses: list[dict[str, Any]] | None = None,
 ) -> tuple[bytes, list[str]]:
     """Acted source audio -> character voice with the source's intonation -> stress edits."""
     warnings: list[str] = []
@@ -482,6 +539,8 @@ def perform(
         warnings.extend(more)
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"stress edits skipped: {exc}")
+    converted, _, more = insert_pauses(converted, out_sr, text, pauses or [])
+    warnings.extend(more)
     peak = float(np.abs(converted).max()) or 1.0
     return _write_wav(converted / peak * 0.9, out_sr), warnings
 

@@ -17,6 +17,8 @@ Everything SmartNarrator needs before `make setup`. Run `make check` at any time
 
 The LLM endpoint is used for manuscript analysis (attribution, director/emotion tagging), heteronym normalization, Proof Studio's assistant, and AI voice casting. Any model the server lists under `GET /v1/models` works; 14B-class instruct models are a good baseline. Hosted endpoints that need a key use `llm.api_key` (sent as a Bearer token).
 
+When the server is Ollama, SmartNarrator detects it (`GET /api/version`) and asks it not to spend tokens on hidden reasoning. Other OpenAI-compatible servers are unchanged. On an Apple Silicon Mac, an Ollama model whose tag ends in `-mlx` runs on the MLX engine; a GGUF tag (`q4_K_M` and similar) stays on llama.cpp. Either works. Put the tag you pulled in `llm.model_name`. On Ollama 0.40 the MLX runner rejects grammar-constrained JSON (`json_object` and `schema` return HTTP 501), so set `llm.json_mode: prompt_only` for an MLX model. SmartNarrator still validates the reply against the schema. [OPTIMIZATION.md](OPTIMIZATION.md) collects these choices by machine: GPU size, Apple Silicon, a remote engine host, and CPU-only.
+
 To scale horizontally across machines:
 
 - **Different LLM roles on different servers**: set `director.base_url`, `casting.base_url`, `proof.base_url`, or `normalize.llm_base_url` (and optional `api_key` / `model_name`). Any `null` field inherits from `llm`:

@@ -10,7 +10,7 @@ Phases 0–6 and MCP are implemented. TTS defaults to a silent stub; set `tts.en
 
 **New here?** [WORKFLOW.md](WORKFLOW.md) walks one story from manuscript to finished audiobook in Proof Studio: ingest, analysis, characters, beat editing, attribution, voices, preview, sign-off and building the book.
 
-See [PREREQUISITES.md](PREREQUISITES.md) for required tools (Python 3.11+, uv, ffmpeg, make, an OpenAI-compatible LLM) and optional GPU TTS.
+See [PREREQUISITES.md](PREREQUISITES.md) for required tools (Python 3.11+, uv, ffmpeg, make, an OpenAI-compatible LLM) and optional GPU TTS. [OPTIMIZATION.md](OPTIMIZATION.md) lists optional speed and memory settings for common machines: one NVIDIA GPU, a smaller GPU, an Apple Silicon Mac, Ollama with MLX models, engines on another machine, and CPU-only.
 
 ```bash
 make setup                     # uv sync + config.yaml from config.example.yaml (kept if present)
@@ -64,7 +64,7 @@ make config FORCE_CONFIG=1 TTS_ENGINE=indextts2 TTS_ENDPOINT=local VOICEDESIGN_E
 make check
 ```
 
-`make serve-engines` picks CUDA, then Apple Metal, then the CPU; choose explicitly with `TTS_DEVICE=cuda:1` / `VOICEDESIGN_DEVICE=cpu`, and `FULL_PRECISION=1` for float32. [PREREQUISITES.md](PREREQUISITES.md#speech-engines-real-voices) has the step-by-step guide, hardware sizes and options for smaller GPUs.
+`make serve-engines` picks CUDA, then Apple Metal, then the CPU; choose explicitly with `TTS_DEVICE=cuda:1` / `VOICEDESIGN_DEVICE=cpu`, and `FULL_PRECISION=1` for float32. [PREREQUISITES.md](PREREQUISITES.md#speech-engines-real-voices) has the step-by-step guide, hardware sizes and options for smaller GPUs. Optional tuning for each of those setups is in [OPTIMIZATION.md](OPTIMIZATION.md).
 
 As an advanced setup the engines can run on another machine (for example a Mac Studio): `make serve-engines SERVE_HOST=0.0.0.0` there, then `make config FORCE_CONFIG=1 TTS_ENDPOINT=http://<host>:9880 VOICEDESIGN_ENDPOINT=http://<host>:9881` here. Audio is sent over HTTP, so no shared folders are needed. LLM roles (`llm`, `director`, `casting`, `normalize`, `proof`) can likewise point at separate OpenAI-compatible servers (`DIRECTOR_BASE_URL=...`, `CASTING_BASE_URL=...`) or a `base_urls` pool of servers for horizontal scaling. See [PREREQUISITES.md](PREREQUISITES.md#running-the-engines-on-another-machine).
 

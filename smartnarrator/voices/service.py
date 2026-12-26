@@ -190,7 +190,7 @@ def cast_voices(
                 spec, _raw = compile_acoustic_spec(
                     llm,
                     evidence[slot.slot_slug],
-                    json_mode="schema",
+                    json_mode=cfg.casting.json_mode or "schema",
                     max_retries=cfg.casting.max_retries + 1,
                 )
             except CastingError as exc:

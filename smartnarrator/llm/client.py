@@ -54,6 +54,36 @@ class _EndpointPool:
             self._in_flight[index] = max(0, self._in_flight[index] - 1)
 
 
+_OLLAMA_CACHE: dict[str, bool] = {}
+_OLLAMA_LOCK = threading.Lock()
+
+
+def _ollama_origin(chat_url: str) -> str:
+    base = chat_url[: -len("/chat/completions")] if chat_url.endswith("/chat/completions") else chat_url
+    return base[: -len("/v1")] if base.endswith("/v1") else base
+
+
+def _is_ollama(chat_url: str) -> bool:
+    """True when this `/v1` endpoint is Ollama. Other servers are left untouched."""
+    origin = _ollama_origin(chat_url)
+    with _OLLAMA_LOCK:
+        cached = _OLLAMA_CACHE.get(origin)
+    if cached is not None:
+        return cached
+    found = False
+    try:
+        with httpx.Client(timeout=0.6) as client:
+            resp = client.get(f"{origin}/api/version")
+        if resp.status_code == 200:
+            data = resp.json()
+            found = isinstance(data, dict) and isinstance(data.get("version"), str)
+    except (httpx.HTTPError, ValueError):
+        found = False
+    with _OLLAMA_LOCK:
+        _OLLAMA_CACHE[origin] = found
+    return found
+
+
 class HttpLlmClient:
     """POST /chat/completions against one or more OpenAI-compatible endpoints."""
 
@@ -126,8 +156,8 @@ class HttpLlmClient:
             "messages": messages,
             "temperature": self.temperature,
             "stream": False,
-            # Qwen3 (and similar) otherwise spend the whole budget on hidden reasoning
-            # and look "frozen" or return empty content under OpenAI-compat.
+            # Harmless on servers that ignore unknown fields. Ollama's OpenAI
+            # endpoint ignores `think` and keeps reasoning on; see below.
             "think": False,
         }
         # Ollama / OpenAI extras — harmless if ignored by the server.
@@ -147,8 +177,14 @@ class HttpLlmClient:
         while True:
             idx, url = self._pool.acquire(exclude=tried)
             tried.add(idx)
+            payload = body
+            # Ollama's /v1 endpoint ignores `think` and keeps reasoning on.
+            # `reasoning_effort: none` turns it off there. Other servers may
+            # reject the field, so it is added only when this endpoint is Ollama.
+            if _is_ollama(url):
+                payload = {**body, "reasoning_effort": "none"}
             try:
-                data = self._post_once(url, body, headers)
+                data = self._post_once(url, payload, headers)
                 break
             except httpx.TransportError:
                 if len(tried) >= len(self._urls):

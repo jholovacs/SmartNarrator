@@ -201,3 +201,31 @@ def test_endpoint_pool_spreads_concurrent_calls_and_fails_over() -> None:
     finally:
         srv_503.close()
         srv_ok.close()
+
+
+def test_ollama_endpoint_disables_reasoning(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    import smartnarrator.llm.client as client_mod
+
+    client_mod._OLLAMA_CACHE.clear()
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "0.40.14"})
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    real = httpx.Client
+    monkeypatch.setattr(
+        client_mod.httpx,
+        "Client",
+        lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
+    )
+    HttpLlmClient(LlmConfig(base_url="http://mac.test/v1", model_name="qwen3:14b")).chat(
+        messages=[{"role": "user", "content": "hi"}]
+    )
+    assert sent[0]["think"] is False
+    assert sent[0]["reasoning_effort"] == "none"
+    client_mod._OLLAMA_CACHE.clear()

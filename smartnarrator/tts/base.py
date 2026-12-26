@@ -32,6 +32,8 @@ class SynthRequest:
     sample_rate: int
     # Acting direction (see smartnarrator.acting); engines that cannot act ignore it.
     acting: dict[str, Any] | None = None
+    # Breath pauses from ‖ marks (smartnarrator.tts.pauses); `text` has the marks removed.
+    pauses: tuple[dict[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
